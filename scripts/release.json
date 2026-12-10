@@ -1,0 +1,21 @@
+{
+  "name": "stagedoor",
+  "repository": "nielsmadan/stagedoor",
+  "workflow": "release.yml",
+  "branch": "main",
+  "initial_version": "0.1.0",
+  "sign": true,
+  "changelog": "CHANGELOG.md",
+  "tag_prefix": "v",
+  "tools": ["git", "uv", "just"],
+  "preflight": [["just", "check-static"], ["just", "coverage"]],
+  "stages": [
+    {
+      "files": ["pyproject.toml", "uv.lock"],
+      "commands": [["{python}", "scripts/release.py", "prepare", "{version}"], ["uv", "lock"]],
+      "checks": [["just", "check-dist"]],
+      "message": "chore: release {version}"
+    }
+  ],
+  "success_message": "GitHub Actions verifies the tagged source and publishes a GitHub release with the wheel, the sdist and SHA256SUMS."
+}
