@@ -1,0 +1,27 @@
+{
+  "update_id": 1008,
+  "message": {
+    "message_id": 501,
+    "from": {
+      "id": 888888888,
+      "is_bot": true,
+      "first_name": "Group"
+    },
+    "chat": {
+      "id": -1001234567890,
+      "title": "Test Forum",
+      "type": "supergroup",
+      "is_forum": true
+    },
+    "date": 1765360800,
+    "message_thread_id": 3,
+    "is_topic_message": true,
+    "text": "as admin",
+    "sender_chat": {
+      "id": -1001234567890,
+      "title": "Test Forum",
+      "type": "supergroup",
+      "is_forum": true
+    }
+  }
+}

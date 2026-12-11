@@ -1,0 +1,33 @@
+state_dir = "~/.local/state/stagedoor"
+socket = "~/.local/state/stagedoor/serve.sock"
+socket_mode = "0600"
+env_file = "~/.config/stagedoor/secrets.env"
+
+[channels.home]
+kind = "telegram"
+token_env = "STAGEDOOR_TELEGRAM_TOKEN"
+chat_id = -1001234567890
+allowed_user_ids = [111111111]
+
+[rooms.ops]
+channel = "home"
+topic_id = 3
+bridge = "callboard"
+members = ["builder-1", "reviewer-1"]
+group = "tg-ops"
+
+[rooms.hooks]
+channel = "home"
+topic_id = 9
+bridge = "command"
+command = ["deliver-to", "{room}"]
+
+[rooms.alerts]
+channel = "home"
+topic_id = 6
+
+[relay]
+state_dir = "~/.local/state/stagedoor/relay"
+callboard_handle = "telegram"
+callboard_bin = "callboard"
+poll_seconds = 5

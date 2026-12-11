@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>example.stagedoor.relay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/example/bin/stagedoor</string>
+        <string>relay</string>
+        <string>--config</string>
+        <string>/opt/example/etc/stagedoor/config.toml</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/example/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>/opt/example/log/stagedoor-relay.log</string>
+    <key>StandardErrorPath</key>
+    <string>/opt/example/log/stagedoor-relay.log</string>
+</dict>
+</plist>

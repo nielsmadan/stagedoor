@@ -1,0 +1,19 @@
+{
+  "update_id": 1012,
+  "message": {
+    "message_id": 501,
+    "from": {
+      "id": 111111111,
+      "is_bot": false,
+      "first_name": "Alice",
+      "last_name": "Example"
+    },
+    "chat": {
+      "id": -1009999999999,
+      "title": "Elsewhere",
+      "type": "supergroup"
+    },
+    "date": 1765360800,
+    "text": "wrong chat"
+  }
+}

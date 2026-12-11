@@ -1,0 +1,24 @@
+{
+  "update_id": 1010,
+  "message": {
+    "message_id": 501,
+    "from": {
+      "id": 111111111,
+      "is_bot": false,
+      "first_name": "Alice",
+      "last_name": "Example"
+    },
+    "chat": {
+      "id": -1001234567890,
+      "title": "Test Forum",
+      "type": "supergroup",
+      "is_forum": true
+    },
+    "date": 1765360800,
+    "message_thread_id": 3,
+    "is_topic_message": true,
+    "forum_topic_edited": {
+      "name": "Ops 2"
+    }
+  }
+}

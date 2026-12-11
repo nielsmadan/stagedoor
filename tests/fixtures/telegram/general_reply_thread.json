@@ -1,0 +1,38 @@
+{
+  "update_id": 1003,
+  "message": {
+    "message_id": 501,
+    "from": {
+      "id": 111111111,
+      "is_bot": false,
+      "first_name": "Alice",
+      "last_name": "Example"
+    },
+    "chat": {
+      "id": -1001234567890,
+      "title": "Test Forum",
+      "type": "supergroup",
+      "is_forum": true
+    },
+    "date": 1765360800,
+    "message_thread_id": 77,
+    "text": "reply in general",
+    "reply_to_message": {
+      "message_id": 70,
+      "from": {
+        "id": 111111111,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example"
+      },
+      "chat": {
+        "id": -1001234567890,
+        "title": "Test Forum",
+        "type": "supergroup",
+        "is_forum": true
+      },
+      "date": 1765360700,
+      "text": "earlier message"
+    }
+  }
+}

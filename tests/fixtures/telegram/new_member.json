@@ -1,0 +1,26 @@
+{
+  "update_id": 1011,
+  "message": {
+    "message_id": 501,
+    "from": {
+      "id": 111111111,
+      "is_bot": false,
+      "first_name": "Alice",
+      "last_name": "Example"
+    },
+    "chat": {
+      "id": -1001234567890,
+      "title": "Test Forum",
+      "type": "supergroup",
+      "is_forum": true
+    },
+    "date": 1765360800,
+    "new_chat_members": [
+      {
+        "id": 222222222,
+        "is_bot": false,
+        "first_name": "Bob"
+      }
+    ]
+  }
+}

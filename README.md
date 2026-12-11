@@ -1,3 +1,221 @@
 # stagedoor
 
-Channel gateway for an agent fleet: chat, intake and alerts over Telegram and other channels. It connects message channels to agent sessions: `stagedoor send` delivers out, and inbound messages reach every agent bound to a room.
+Channel gateway for an agent fleet: chat, intake and alerts over Telegram. Agents send messages out with one command. Messages you type in a Telegram topic reach the agents bound to that topic, and their replies come back.
+
+## Scope and goal
+
+stagedoor holds the chat credentials, polls the chat, and keeps a durable record of what it received and sent. Stagedoor's interfaces never hand the bot token to an agent session; see [Security](#security) for who can still read it.
+
+**Long-term goal:** other channels besides Telegram, and other ways to carry a message to an agent. It is version 0.x and has one channel kind (`telegram`) and two bridge kinds (`callboard`, `command`). Only text is carried.
+
+**In this repo:** the `stagedoor` CLI with its two long-running processes, `serve` and `relay`. [`docs/design.md`](docs/design.md) records why it is built this way and what later changes must keep.
+
+**Not in this repo:**
+
+- **The tools it builds on:** [callboard](https://github.com/nielsmadan/callboard) for messages between agents, and [bellhop](https://github.com/nielsmadan/bellhop) to ring agent sessions. Only the `callboard` bridge needs them.
+- **Approvals.** A chat message is not proof that a person approved something. See [Security](#security).
+- **Machine setup:** users, service installation and deployment. The plists in [`docs/launchd/`](docs/launchd/) are examples.
+- **Anything private.** Examples use made-up names and IDs.
+
+## The model
+
+- A **channel** is one chat account: a Telegram bot token and one group chat, plus the Telegram user IDs allowed to speak.
+- A **room** is a place in a channel: one forum topic, or the General topic. A room has a name and optionally a **bridge**.
+- A **bridge** says where inbound messages go. `callboard` posts them into a callboard group whose members are agents. `command` runs a program with the message on stdin. A room without a bridge is send-only: stagedoor can post there, and anything typed there is dropped.
+- **serve** is the only process that holds tokens. It polls Telegram, stores inbound messages, sends outbound ones, and answers on a Unix socket.
+- **relay** carries stored inbound messages to the bridge and bridge replies back to serve. It never sees a token.
+
+```
+Telegram topic                         agents
+     |  ^                                ^  |
+     v  |                                |  v
+   serve (token, sqlite)  <--socket-->  relay  --> callboard group / command
+     ^
+     |  stagedoor send <room> "text"
+```
+
+Inbound: you type in a topic, serve stores the message, relay delivers it to the bridge, and only then acknowledges it. Outbound: `stagedoor send` asks serve to post. A message forwarded into the chat, or sent through another bot, is relayed with `(forwarded)` or `(via bot)` after the sender's name. A reply posted in a room's callboard group by anyone but the relay is sent to the topic as `<member>: text`, threaded to the relayed message when the agent's callboard reply points at it, and unthreaded otherwise.
+
+## Install
+
+Python 3.13 or later. The one dependency is `httpx`.
+
+```sh
+uv tool install .          # from a checkout of this repo
+stagedoor --version
+command -v stagedoor callboard bellhop   # note these directories for the launchd PATH
+```
+
+For the `callboard` bridge, `callboard` and `bellhop` must be on the `PATH` of the relay.
+
+## Set up a Telegram channel
+
+1. In Telegram, message BotFather, send `/newbot`, and keep the token it gives you.
+2. Create a group, turn on Topics in its settings (this makes it a forum), and add the bot.
+3. Make the bot an **administrator**. With privacy mode on, a bot that is not an admin never sees plain messages in topics. `stagedoor doctor` checks this.
+4. Create one topic per room.
+5. Put the token in an env file that only you can read, for example `~/.config/stagedoor/secrets.env`:
+
+   ```
+   STAGEDOOR_TELEGRAM_TOKEN=123456:example-token
+   ```
+
+6. Find the IDs. **Stop serve first.** Telegram allows one poller per token, and a second one conflicts with serve. Post a message in each topic, then read the pending updates without an offset, so nothing is confirmed:
+
+   ```sh
+   set -a; . ~/.config/stagedoor/secrets.env; set +a
+   curl -s "https://api.telegram.org/bot${STAGEDOOR_TELEGRAM_TOKEN}/getUpdates"
+   ```
+
+   In each update, `message.chat.id` is the `chat_id` (a supergroup's is negative and starts `-100`), `message.message_thread_id` is the room's `topic_id` (a message in General has none), and `message.from.id` is a user ID for `allowed_user_ids`. Do not paste the token or this output anywhere public. The token is in the URL, so other users on the machine can see it in `ps` while `curl` runs.
+
+## Configuration
+
+The default path is `$XDG_CONFIG_HOME/stagedoor/config.toml`, or `~/.config/stagedoor/config.toml`. Every command takes `--config PATH`. A complete example is in [`docs/config.example.toml`](docs/config.example.toml). Unknown keys are errors. Relative paths are relative to the config file; `~/` is the home directory.
+
+Top level:
+
+| Key | Default | Notes |
+|---|---|---|
+| `state_dir` | `$XDG_STATE_HOME/stagedoor` or `~/.local/state/stagedoor` | Holds the lock, the database and the socket. |
+| `socket` | `<state_dir>/serve.sock` | At most 100 bytes long. |
+| `socket_mode` | `"0600"` | Octal string of 3 or 4 digits. |
+| `env_file` | none | `KEY=VALUE` lines; `#` comments and quoted values are allowed. The process environment wins over the file. |
+
+`[channels.NAME]`, all keys required:
+
+| Key | Validation |
+|---|---|
+| `kind` | Must be `"telegram"`. |
+| `token_env` | Name of the variable holding the bot token. Two channels may not share one. |
+| `chat_id` | Integer. |
+| `allowed_user_ids` | List of integers. Messages from anyone else are dropped. An empty list admits nobody. |
+
+`[rooms.NAME]`:
+
+| Key | Default | Validation |
+|---|---|---|
+| `channel` | required | Must name a configured channel. |
+| `topic_id` | none, the General topic | Integer. Two rooms may not share a channel and topic. |
+| `bridge` | none, send-only | `"callboard"` or `"command"`. |
+| `members` | required for `callboard` | Non-empty list of callboard handles, each matching `^[a-z0-9][a-z0-9_-]{0,63}$`. |
+| `group` | `tg-<room name>` | Callboard group name, same pattern. Two rooms may not share a group. Set it when the room name does not fit the pattern. |
+| `command` | required for `command` | Non-empty argument list, run without a shell. `{room}` in any argument is replaced by the room name. |
+
+`members` and `group` are only valid with `bridge = "callboard"`, and `command` only with `bridge = "command"`.
+
+`[relay]`, all optional:
+
+| Key | Default | Validation |
+|---|---|---|
+| `state_dir` | `<state_dir>/relay` | Holds the relay's lock and database. |
+| `callboard_handle` | `"telegram"` | Handle pattern as above. |
+| `callboard_bin` | `"callboard"` | Looked up on `PATH`. |
+| `poll_seconds` | `5` | A positive number of seconds: how long the relay long-polls serve for new inbound messages, and how long it sleeps when idle. Values above 60 act as 60. |
+
+## Commands
+
+```
+stagedoor serve  [--config PATH]
+stagedoor relay  [--config PATH]
+stagedoor send   ROOM [TEXT] [--silent] [--from LABEL] [--reply-to ID] [--key KEY] [--json] [--config PATH]
+stagedoor status [--json] [--config PATH]
+stagedoor rooms  [--json] [--config PATH]
+stagedoor doctor [--config PATH]
+stagedoor --version
+```
+
+**serve** polls each channel and serves the socket. It takes a lock in `state_dir`; a second serve exits 1. SIGTERM or SIGINT stops it cleanly. It deletes delivered and finished records older than 30 days; undelivered inbound messages stay.
+
+**relay** takes its own lock; a second relay exits 1. SIGTERM or SIGINT stops it. It deletes its records of delivered and parked messages older than 30 days, and it removes every channel's `token_env` variable from the environment it passes to callboard and command bridges.
+
+**send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; longer than 4096 is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the text with `LABEL: `. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
+
+**status** shows each channel's last poll and last error, the count of inbound messages not yet acknowledged, drops today by reason, and outbound sends in a problem state.
+
+**rooms** lists the configured rooms: name, channel, topic, bridge. It reads the config only and does not need serve.
+
+**doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, and serve answers. It prints `ok` or `FAIL` per check.
+
+With `--json`, `send`, `status` and `rooms` print JSON on stdout. `send` prints `ok`, `id`, `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | The operation failed. For `send`: `send_failed`, `send_uncertain`, `busy` or `internal`. For `status`: serve unreachable or returned an error. For `doctor`: any check failed or the config does not parse. For `serve` and `relay`: another instance is running; serve also exits 1 when it cannot listen on the socket. |
+| 2 | Usage or config error: bad arguments, empty text, an invalid config, or `bad_request` from serve. |
+| 3 | `send` only: `unknown_room`. |
+| 4 | `send` only: serve is not reachable on the socket. |
+
+Error codes from `send` on stderr: `bad_request`, `unknown_room`, `send_failed`, `send_uncertain`, `busy`, `internal`. An error with `retry_after` says how long to wait.
+
+## Delivery
+
+**Inbound is at-least-once.** Serve stores each accepted message before it moves its Telegram offset, and relay acknowledges a message only after the bridge took it. A crash between the two repeats the message. Serve ignores an update it has already stored, so Telegram redelivery does not duplicate. For the callboard bridge, the relay looks in the group's history for its own post before posting again, so a retry does not double-post. A `command` bridge may run twice for one message; the command receives the message `id` and should treat it as a key.
+
+The `command` bridge gets one JSON object on stdin with `id`, `channel`, `room`, `sender_id`, `sender_name`, `text`, `platform_message_id`, `sent_at` and `received_at`. Exit 0 means delivered. Any other exit, or running longer than 60 seconds, is a failed attempt.
+
+**A failed delivery is retried** with backoff from 5 seconds up to 5 minutes. After 5 attempts, or at once on a permanent error, the message is parked and the relay posts a notice in the room: `Could not deliver #N to callboard`.
+
+**A callboard room needs a joined member.** The relay posts into callboard as a human handle (`relay.callboard_handle`, joined by the relay itself). `group create` needs at least one member who has joined callboard. A room whose members have not joined stays inactive: its messages are retried, parked after 5 attempts, and a notice is posted in the room. The relay rechecks every few minutes and adds members who join later.
+
+**Dropped messages.** Serve drops, and counts in `status`, messages from other chats, anonymous admins, bots, users not in `allowed_user_ids`, topics with no room, send-only rooms, edited messages, service messages and malformed updates. Photos, voice, documents and other non-text content are dropped too; in a room with a bridge, serve replies once per message (or album) in the topic with `Only text messages are supported for now.`
+
+**Outbound states.** Every send is stored. Its state is one of:
+
+| State | Meaning |
+|---|---|
+| `pending` | In flight. A repeat with the same `--key` returns `busy`. |
+| `sent` | Telegram accepted every chunk. A repeat returns the stored result and sends nothing. |
+| `retryable` | A transient failure: network trouble with a known unsent chunk, a 429, or cancellation. Serve retries a few times within 30 seconds first. A repeat with the same `--key` resumes at the first unsent chunk. |
+| `failed` | Telegram refused permanently. A repeat returns the stored error as `send_failed`. |
+| `uncertain` | Telegram may have received the message but the reply was lost. A repeat returns `send_uncertain`. |
+| `interrupted` | Serve stopped mid-send. Treated like `uncertain`. |
+
+`uncertain` and `interrupted` are never re-sent automatically: the message may already be in the chat, and a second copy is worse than a missing one. Look at the chat, then send again with a new key if needed.
+
+Without `--key` every send is a new message. With one, a repeat never sends a chunk twice. A key is global, not per room: reusing a key with a different room or text returns the earlier result and sends nothing, so use a distinct key per message. The relay forwards agent replies with the key `cb:<callboard message id>`.
+
+## Running under launchd
+
+Examples are in [`docs/launchd/`](docs/launchd/): `example.stagedoor.serve.plist` and `example.stagedoor.relay.plist`. Copy them, change the label, the paths and the config location, and load them. Both are placeholders with made-up paths.
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/LABEL.plist    # a user agent; use `system` and /Library/LaunchDaemons for a dedicated service user
+launchctl kickstart -k gui/$(id -u)/LABEL                               # restart after a config change
+launchctl bootout gui/$(id -u)/LABEL                                    # stop and unload
+```
+
+- `PATH` must include the directories holding `stagedoor` and, for the relay, `callboard` and `bellhop`; run `command -v stagedoor callboard bellhop` to find them, and use the real `stagedoor` path in `ProgramArguments`. launchd's default `PATH` has none of them. Only the relay plist needs `callboard` and `bellhop` on its `PATH`.
+- `KeepAlive` with `SuccessfulExit` set to false restarts the process after any non-zero exit and leaves it stopped after a clean one. `ThrottleInterval` 10 spaces out restarts. Serve gives in-flight requests 10 seconds after a stop signal and then cancels them, so a send cut off then ends `retryable` or `uncertain`; `ExitTimeOut` 30 leaves headroom beyond that.
+- Give serve the token with `env_file` in the config, and keep that file mode 0600. Do not put the token in the plist: plists are normally world-readable. The relay needs no token.
+- Both write to log files. Make the directory first.
+- Serve and relay run as different users only if both configs set the same `socket` and each user can reach it; the defaults come from each process's own `state_dir`, so set `socket` explicitly in that case and give the relay its own `[relay] state_dir`.
+- A config error exits 2 and launchd restarts it every 10 seconds. Check the log if a service keeps cycling.
+
+## First run
+
+1. Write the config and the env file (see above).
+2. For a `callboard` room, make sure every member has joined callboard first.
+3. Start serve, then relay. The relay backs off and retries while serve is not up.
+4. Run `stagedoor doctor`; every line should say `ok`.
+5. Run `stagedoor send ROOM hi`, then type in the topic and watch the bridge receive it.
+
+## Security
+
+- **The socket is all-or-nothing.** Serve has no per-operation authorization. Anyone who can open its socket can send to any room under any label, read pending inbound messages and acknowledge them. The only control is the socket file mode.
+- **The token belongs to the user running serve.** That user, and in a shared-user setup every process of that user, can read it from the env file or the process environment, as well as the chat and the database. The socket mode is a convenience, not a boundary between agents of one user.
+- **Callboard posts from the relay's handle are not authenticated.** Anything that can act as that handle can post text that looks like a Telegram message. A relayed message must never count as an approval.
+- **`allowed_user_ids` is the only gate on who can speak.** Everyone listed can reach every room's bridge.
+- **Before anything that carries authority flows through it, run serve as its own user,** with the token, the state directory and the socket readable only by that user. Give only trusted processes access to the socket. To let other users' agents send, put a send-only wrapper of your own in front of it; stagedoor does not provide one.
+
+## Development
+
+```sh
+just setup     # install dependencies and git hooks
+just check     # lint, type check, tests with coverage
+just check-dist
+just release --dry-run   # cut a release with curtains: patch|minor|major or X.Y.Z, --yes
+```
