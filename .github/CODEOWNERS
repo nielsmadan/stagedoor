@@ -1,0 +1,5 @@
+/.github/CODEOWNERS @nielsmadan
+/.github/workflows/ @nielsmadan
+/Justfile @nielsmadan
+/lefthook.yml @nielsmadan
+/scripts/ @nielsmadan
