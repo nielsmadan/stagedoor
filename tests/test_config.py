@@ -287,7 +287,7 @@ def test_load_config_reports_bad_toml(tmp_path: Path) -> None:
 
 
 def test_example_config_parses() -> None:
-    path = Path(__file__).parent.parent / "docs" / "config.example.toml"
+    path = Path(__file__).parent.parent / "examples" / "config.example.toml"
     config = load_config(path, {"HOME": "/home/alice"})
     assert set(config.rooms) == {"ops", "hooks", "alerts"}
     assert isinstance(config.rooms["ops"].bridge, CallboardBridge)

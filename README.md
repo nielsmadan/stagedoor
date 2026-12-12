@@ -14,7 +14,7 @@ stagedoor holds the chat credentials, polls the chat, and keeps a durable record
 
 - **The tools it builds on:** [callboard](https://github.com/nielsmadan/callboard) for messages between agents, and [bellhop](https://github.com/nielsmadan/bellhop) to ring agent sessions. Only the `callboard` bridge needs them.
 - **Approvals.** A chat message is not proof that a person approved something. See [Security](#security).
-- **Machine setup:** users, service installation and deployment. The plists in [`docs/launchd/`](docs/launchd/) are examples.
+- **Machine setup:** users, service installation and deployment. The plists in [`examples/launchd/`](examples/launchd/) are examples.
 - **Anything private.** Examples use made-up names and IDs.
 
 ## The model
@@ -71,7 +71,7 @@ For the `callboard` bridge, `callboard` and `bellhop` must be on the `PATH` of t
 
 ## Configuration
 
-The default path is `$XDG_CONFIG_HOME/stagedoor/config.toml`, or `~/.config/stagedoor/config.toml`. Every command takes `--config PATH`. A complete example is in [`docs/config.example.toml`](docs/config.example.toml). Unknown keys are errors. Relative paths are relative to the config file; `~/` is the home directory.
+The default path is `$XDG_CONFIG_HOME/stagedoor/config.toml`, or `~/.config/stagedoor/config.toml`. Every command takes `--config PATH`. A complete example is in [`examples/config.example.toml`](examples/config.example.toml). Unknown keys are errors. Relative paths are relative to the config file; `~/` is the home directory.
 
 Top level:
 
@@ -180,7 +180,7 @@ Without `--key` every send is a new message. With one, a repeat never sends a ch
 
 ## Running under launchd
 
-Examples are in [`docs/launchd/`](docs/launchd/): `example.stagedoor.serve.plist` and `example.stagedoor.relay.plist`. Copy them, change the label, the paths and the config location, and load them. Both are placeholders with made-up paths.
+Examples are in [`examples/launchd/`](examples/launchd/): `example.stagedoor.serve.plist` and `example.stagedoor.relay.plist`. Copy them, change the label, the paths and the config location, and load them. Both are placeholders with made-up paths.
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/LABEL.plist    # a user agent; use `system` and /Library/LaunchDaemons for a dedicated service user
