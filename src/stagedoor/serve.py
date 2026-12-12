@@ -132,7 +132,12 @@ def send_failure(error: TelegramError) -> tuple[FinishedState, ProtocolError]:
 
 def stored_outcome(record: OutboundRecord) -> dict[str, Any]:
     if record.state == "sent":
-        return {"id": record.id, "platform_message_ids": list(record.platform_message_ids)}
+        return {
+            "id": record.id,
+            "room": record.room,
+            "repeated": True,
+            "platform_message_ids": list(record.platform_message_ids),
+        }
     if record.state == "pending":
         raise ProtocolError(
             BUSY, f"outbound #{record.id} with this client_key is still sending", permanent=False
@@ -568,7 +573,13 @@ class Server:
             raise
         finally:
             lock.release()
-        return {"id": outbound_id, "platform_message_ids": ids, "warnings": warnings}
+        return {
+            "id": outbound_id,
+            "room": room.name,
+            "repeated": False,
+            "platform_message_ids": ids,
+            "warnings": warnings,
+        }
 
     async def _deliver(
         self,

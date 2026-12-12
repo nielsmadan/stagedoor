@@ -153,7 +153,13 @@ def run(capsys: pytest.CaptureFixture[str], argv: list[str], deps: Deps) -> tupl
     return code, out.out, out.err
 
 
-SENT = {"id": 4, "platform_message_ids": [10], "warnings": ["reply target unknown"]}
+SENT = {
+    "id": 4,
+    "room": "ops",
+    "repeated": False,
+    "platform_message_ids": [10],
+    "warnings": ["reply target unknown"],
+}
 
 
 def test_send_text_prints_id_and_warnings(
@@ -193,6 +199,27 @@ def test_send_text_prints_id_and_warnings(
             },
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("result", "line"),
+    [
+        (
+            {**SENT, "room": "general", "repeated": True},
+            "already sent 4 to general (repeated --key; nothing sent)",
+        ),
+        ({"id": 4, "platform_message_ids": [10]}, "sent 4 to ops"),
+    ],
+)
+def test_send_text_names_result_room_and_repeat(
+    capsys: pytest.CaptureFixture[str], config_path: Path, result: dict[str, Any], line: str
+) -> None:
+    code, out, _ = run(
+        capsys,
+        ["send", "ops", "hi", "--key", "k1", "--config", str(config_path)],
+        make_deps(FakeServe({"send": result})),
+    )
+    assert (code, out) == (0, f"{line}\n")
 
 
 def test_send_reads_stdin_when_text_omitted(

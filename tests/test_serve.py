@@ -242,7 +242,14 @@ async def test_send_loud_and_silent(short_dir: Path) -> None:
     async with running(serve_config(short_dir)) as h:
         loud = await h.call("send", room="ops", text="deploy done")
         silent = await h.call("send", room="general", text="fyi", silent=True, sender="bot")
-        assert loud == {"ok": True, "id": 1, "platform_message_ids": [9001], "warnings": []}
+        assert loud == {
+            "ok": True,
+            "id": 1,
+            "room": "ops",
+            "repeated": False,
+            "platform_message_ids": [9001],
+            "warnings": [],
+        }
         assert silent["platform_message_ids"] == [9002]
         assert h.fake.sent == [
             {"chat_id": CHAT, "message_thread_id": 3, "text": "deploy done"},
@@ -290,8 +297,18 @@ async def test_client_key_replay_returns_stored_result(short_dir: Path) -> None:
     async with running(serve_config(short_dir)) as h:
         first = await h.call("send", room="ops", text="once", client_key="cb:5")
         again = await h.call("send", room="ops", text="once", client_key="cb:5")
-        assert again == first
+        assert first["repeated"] is False
+        assert again == {**first, "repeated": True}
         assert len(h.fake.sent) == 1
+
+
+@sync
+async def test_client_key_replay_names_the_room_it_went_to(short_dir: Path) -> None:
+    async with running(serve_config(short_dir)) as h:
+        await h.call("send", room="ops", text="once", client_key="cb:5")
+        again = await h.call("send", room="general", text="other", client_key="cb:5")
+        assert (again["room"], again["repeated"]) == ("ops", True)
+        assert [p["text"] for p in h.fake.sent] == ["once"]
 
 
 @sync
@@ -344,11 +361,19 @@ async def test_rate_limit_beyond_budget_is_transient_and_replay_resumes(short_di
         assert (error.code, error.permanent, error.retry_after) == ("send_failed", False, 20.0)
         assert (await h.call("status"))["outbound_problems"] == {"retryable": 1}
         result = await h.call("send", room="ops", text="replayed body", client_key="cb:7")
-        assert result == {"ok": True, "id": 1, "platform_message_ids": [11, 12], "warnings": []}
+        assert result == {
+            "ok": True,
+            "id": 1,
+            "room": "ops",
+            "repeated": False,
+            "platform_message_ids": [11, 12],
+            "warnings": [],
+        }
         assert [p["text"][0] for p in fake.sent] == ["a", "b", "b", "b"]
         assert h.sleeper.retries == [20.0]
         assert (await h.call("status"))["outbound_problems"] == {}
-        assert await h.call("send", room="ops", text=text, client_key="cb:7") == result
+        again = await h.call("send", room="ops", text=text, client_key="cb:7")
+        assert again == {**result, "repeated": True}
 
 
 @pytest.mark.parametrize(
@@ -796,7 +821,12 @@ def record(state: OutboundState, error: str | None = None) -> OutboundRecord:
 
 
 def test_stored_outcome_sent() -> None:
-    assert stored_outcome(record("sent")) == {"id": 4, "platform_message_ids": [5, 6]}
+    assert stored_outcome(record("sent")) == {
+        "id": 4,
+        "room": "ops",
+        "repeated": True,
+        "platform_message_ids": [5, 6],
+    }
 
 
 @pytest.mark.parametrize(
