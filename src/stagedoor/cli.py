@@ -149,8 +149,15 @@ def run_send(args: argparse.Namespace, deps: Deps) -> int:
     if args.json:
         emit(result)
     else:
-        print(f"sent {result['id']} to {args.room}")
+        print(format_sent(result, args.room))
     return 0
+
+
+def format_sent(result: Mapping[str, Any], requested_room: str) -> str:
+    room = result.get("room", requested_room)
+    if result.get("repeated"):
+        return f"already sent {result['id']} to {room} (repeated --key; nothing sent)"
+    return f"sent {result['id']} to {room}"
 
 
 def report_send_error(error: ProtocolError, *, as_json: bool) -> int:

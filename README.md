@@ -129,7 +129,7 @@ stagedoor --version
 
 **relay** takes its own lock; a second relay exits 1. SIGTERM or SIGINT stops it. It deletes its records of delivered and parked messages older than 30 days, and it removes every channel's `token_env` variable from the environment it passes to callboard and command bridges.
 
-**send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; longer than 4096 is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the text with `LABEL: `. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
+**send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; longer than 4096 is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the text with `LABEL: `. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`. When a repeated `--key` returns the earlier result and nothing is sent, it prints `already sent ID to ROOM (repeated --key; nothing sent)`. In both lines `ROOM` is the room the message went to, which for a repeated key can differ from the room you named; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
 
 **status** shows each channel's last poll and last error, the count of inbound messages not yet acknowledged, drops today by reason, and outbound sends in a problem state.
 
@@ -137,7 +137,7 @@ stagedoor --version
 
 **doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, and serve answers. It prints `ok` or `FAIL` per check.
 
-With `--json`, `send`, `status` and `rooms` print JSON on stdout. `send` prints `ok`, `id`, `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
+With `--json`, `send`, `status` and `rooms` print JSON on stdout. `send` prints `ok`, `id`, `room` (the room the message went to), `repeated` (`true` when a repeated `--key` returned the earlier result and nothing was sent), `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
 
 Exit codes:
 
@@ -168,7 +168,7 @@ The `command` bridge gets one JSON object on stdin with `id`, `channel`, `room`,
 | State | Meaning |
 |---|---|
 | `pending` | In flight. A repeat with the same `--key` returns `busy`. |
-| `sent` | Telegram accepted every chunk. A repeat returns the stored result and sends nothing. |
+| `sent` | Telegram accepted every chunk. A repeat returns the stored result, marked `repeated`, and sends nothing. |
 | `retryable` | A transient failure: network trouble with a known unsent chunk, a 429, or cancellation. Serve retries a few times within 30 seconds first. A repeat with the same `--key` resumes at the first unsent chunk. |
 | `failed` | Telegram refused permanently. A repeat returns the stored error as `send_failed`. |
 | `uncertain` | Telegram may have received the message but the reply was lost. A repeat returns `send_uncertain`. |
@@ -176,7 +176,7 @@ The `command` bridge gets one JSON object on stdin with `id`, `channel`, `room`,
 
 `uncertain` and `interrupted` are never re-sent automatically: the message may already be in the chat, and a second copy is worse than a missing one. Look at the chat, then send again with a new key if needed.
 
-Without `--key` every send is a new message. With one, a repeat never sends a chunk twice. A key is global, not per room: reusing a key with a different room or text returns the earlier result and sends nothing, so use a distinct key per message. The relay forwards agent replies with the key `cb:<callboard message id>`.
+Without `--key` every send is a new message. With one, a repeat never sends a chunk twice. A key is global, not per room: reusing a key with a different room or text returns the earlier result and sends nothing, so use a distinct key per message. That result names the room the earlier message went to. A repeat that resumes a `retryable` send does send its remaining chunks, so its result is not marked `repeated`. The relay forwards agent replies with the key `cb:<callboard message id>`.
 
 ## Running under launchd
 
