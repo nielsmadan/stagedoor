@@ -55,5 +55,6 @@ check-dist: build
     done
 
 # Cut a release with curtains: --dry-run, patch|minor|major or X.Y.Z, --yes.
+[positional-arguments]
 release *args:
-    @LEFTHOOK=0 curtains {{args}}
+    @curtains "$@"

@@ -5,6 +5,7 @@ on:
     branches: ["**"]
     tags-ignore: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,3 +31,19 @@ jobs:
         run: uv sync --locked --all-groups
       - name: Static analysis, tests and coverage
         run: just check
+
+  release-checks:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.12.13"
+          python-version: "3.13"
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.58.0"
+      - name: Build and smoke-test release assets
+        run: just check-dist

@@ -75,9 +75,9 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked --all-groups
       - name: Static analysis
-        run: just check-static
+        run: just --justfile ../Justfile --working-directory . check-static
       - name: Tests with branch coverage
-        run: just coverage
+        run: just --justfile ../Justfile --working-directory . coverage
       - name: Build and smoke-test release assets
         run: just --justfile ../Justfile --working-directory . check-dist
       - name: Generate release notes and checksums
