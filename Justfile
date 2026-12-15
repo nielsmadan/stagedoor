@@ -58,3 +58,5 @@ check-dist: build
 [positional-arguments]
 release *args:
     @curtains "$@"
+
+# ruleset check, not to be merged

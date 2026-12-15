@@ -219,3 +219,5 @@ just check     # lint, type check, tests with coverage
 just check-dist
 just release --dry-run   # cut a release with curtains: patch|minor|major or X.Y.Z, --yes
 ```
+
+<!-- ruleset check, not to be merged -->
