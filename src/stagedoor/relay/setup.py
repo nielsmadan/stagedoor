@@ -77,6 +77,20 @@ class GroupSetup:
         log.info("group %s: reply cursor initialized at %s", group, last or "the start")
         return True
 
+    def init_cursors(self, group: str) -> bool:
+        try:
+            main = self._history.latest(group)
+        except HistoryError as exc:
+            log.warning("%s; reply cursor not initialized", exc)
+            return False
+        try:
+            thread = self._history.latest(group, replies_to=self._handle)
+        except HistoryError as exc:
+            log.warning("%s; starting filtered history at the main boundary", exc)
+            thread = main
+        self._state.initialize_cursors(group, main, thread)
+        return True
+
     def _ensure_handle(self) -> set[str] | None:
         who = self._cb.run(["who"])
         if not who.ok and who.code == "unknown_handle":
@@ -117,8 +131,13 @@ class GroupSetup:
         if present is None:
             return None
         self._add_members(room, bridge, [m for m in joined if m not in present])
-        if not self._state.cursor(bridge.group).initialized and not self.init_cursor(bridge.group):
-            return None
+        if not self._state.cursor(bridge.group).initialized:
+            if not self.init_cursors(bridge.group):
+                return None
+        elif not self._state.thread_cursor(bridge.group).initialized:
+            self._state.set_thread_cursor(
+                bridge.group, self._state.cursor(bridge.group).last_message_id
+            )
         return joined
 
     def _create_group(

@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 
 from stagedoor.config import CallboardBridge, Room
@@ -7,8 +8,10 @@ from stagedoor.protocol import ProtocolError
 from stagedoor.relay.context import Context
 from stagedoor.relay.history import HistoryFailed, HistoryTooLong, Page
 from stagedoor.relay.setup import GroupSetup, callboard_rooms
+from stagedoor.timing import iso
 
 log = logging.getLogger(__name__)
+WATERMARK_CALLS = 2
 
 
 def reply_fields(
@@ -44,41 +47,141 @@ class ReplyForwarder:
                 self._forward_room(room, bridge)
 
     def _forward_room(self, room: Room, bridge: CallboardBridge) -> None:
-        for _ in range(self._ctx.history.paging.max_pages):
-            cursor = self._state.cursor(bridge.group).last_message_id
-            try:
-                page = self._next_page(bridge.group, cursor)
-            except HistoryFailed as exc:
-                self._history_failed(bridge.group, cursor, exc)
-                return
-            for message in page.messages:
-                if self._ctx.stopping() or not self._forward(room, message):
-                    return
-                self._state.set_cursor(bridge.group, str(message["id"]))
-            if not page.more or not page.messages:
-                return
+        self._forward_stream(room, bridge.group, thread=False)
+        if not self._ctx.stopping():
+            self._forward_stream(room, bridge.group, thread=True)
 
-    def _next_page(self, group: str, cursor: str | None) -> Page:
+    def _forward_stream(self, room: Room, group: str, *, thread: bool) -> None:
+        get_cursor = self._state.thread_cursor if thread else self._state.cursor
+        set_cursor = self._state.set_thread_cursor if thread else self._state.set_cursor
+        budget = self._ctx.history.paging.max_pages
+        watermark: str | None = None
+        cursor = get_cursor(group).last_message_id
+        try:
+            if thread and cursor is None and budget > 1 and self._state.thread_scan(group) is None:
+                watermark = self._ctx.history.latest(group)
+                budget -= 1
+            elif thread and cursor is not None and budget > WATERMARK_CALLS:
+                sample = self._ctx.history.page(group, after=cursor)
+                budget -= 1
+                if sample.messages:
+                    watermark = self._ctx.history.latest(group)
+                    budget -= 1
+            for _ in range(budget):
+                cursor = get_cursor(group).last_message_id
+                page = self._next_page(group, cursor, thread=thread, budget=budget)
+                if self._ctx.stopping():
+                    return
+                for message in page.messages:
+                    if self._ctx.stopping():
+                        return
+                    message_id = str(message["id"])
+                    disposed = self._state.reply_disposed(group, message_id)
+                    processed, terminal = (
+                        (True, True)
+                        if disposed
+                        else self._process_message(room, group, message, thread=thread)
+                    )
+                    if not processed:
+                        return
+                    self._state.checkpoint_reply(
+                        group, message_id, thread=thread, terminal=terminal
+                    )
+                if not page.more or not page.messages:
+                    if (
+                        thread
+                        and not page.messages
+                        and watermark is not None
+                        and self._state.thread_scan(group) is None
+                    ):
+                        set_cursor(group, watermark)
+                    return
+                watermark = None
+        except HistoryFailed as exc:
+            self._history_failed(group, cursor, exc, thread=thread)
+
+    def _process_message(
+        self, room: Room, group: str, message: Mapping[str, Any], *, thread: bool
+    ) -> tuple[bool, bool]:
+        sender, body = message.get("sender"), message.get("body")
+        if sender == self._ctx.handle or not isinstance(body, str) or not body.strip():
+            return True, False
+        parent = message.get("parent_id")
+        mapped = (
+            self._state.inbound_for_message(parent, room.name) if isinstance(parent, str) else None
+        )
+        if (
+            mapped is None
+            and (thread or isinstance(parent, str))
+            and self._hold_unmapped(room.name, group, str(message["id"]), thread=thread)
+        ):
+            return False, False
+        if thread and mapped is None:
+            return True, False
+        completed = self._forward(room, message, mapped)
+        return completed, completed and isinstance(parent, str)
+
+    def _hold_unmapped(self, room: str, group: str, message_id: str, *, thread: bool) -> bool:
+        since = iso(self._ctx.deps.clock() - timedelta(minutes=10))
+        if self._state.pending_post(room, since):
+            return True
+        if thread:
+            log.warning("group %s: skipping unmapped reply %s", group, message_id)
+        return False
+
+    def _next_page(self, group: str, cursor: str | None, *, thread: bool, budget: int) -> Page:
+        replies_to = self._ctx.handle if thread else None
         if cursor is not None:
-            return self._ctx.history.page(group, after=cursor)
+            return self._ctx.history.page(group, after=cursor, replies_to=replies_to)
+        if thread:
+            return self._first_thread_page(group, budget)
         collected: list[Mapping[str, Any]] = []
         try:
-            for page in self._ctx.history.backward(group, sender=None, quiet=True):
+            for page in self._ctx.history.backward(
+                group, sender=None, quiet=True, replies_to=replies_to
+            ):
                 collected[:0] = page.messages
         except HistoryTooLong as exc:
             log.warning("%s", exc)
         return Page(collected, more=False)
 
-    def _history_failed(self, group: str, cursor: str | None, exc: HistoryFailed) -> None:
+    def _first_thread_page(self, group: str, budget: int) -> Page:
+        oldest = self._state.thread_scan(group)
+        for _ in range(budget):
+            if self._ctx.stopping():
+                return Page([], more=False)
+            before = str(oldest["id"]) if oldest is not None else None
+            page = self._ctx.history.page(group, before=before, replies_to=self._ctx.handle)
+            if page.messages:
+                oldest = {
+                    key: page.messages[0].get(key) for key in ("id", "sender", "body", "parent_id")
+                }
+                self._state.set_thread_scan(group, oldest)
+            if not page.more or not page.messages:
+                return Page([] if oldest is None else [oldest], more=False)
+        return Page([], more=False)
+
+    def _history_failed(
+        self, group: str, cursor: str | None, exc: HistoryFailed, *, thread: bool
+    ) -> None:
+        if cursor is None and thread and exc.code == "message_not_found":
+            self._state.clear_thread_scan(group)
+            return
         if cursor is None or exc.code != "message_not_found":
             self._setup.report(str(exc), exc.code)
             return
         log.error("group %s: reply cursor %s no longer exists; re-initializing", group, cursor)
-        self._setup.init_cursor(group)
+        if thread:
+            try:
+                latest = self._ctx.history.latest(group, replies_to=self._ctx.handle)
+            except HistoryFailed as latest_error:
+                self._setup.report(str(latest_error), latest_error.code)
+                return
+            self._state.set_thread_cursor(group, latest)
+        else:
+            self._setup.init_cursor(group)
 
-    def _forward(self, room: Room, message: Mapping[str, Any]) -> bool:
-        parent = message.get("parent_id")
-        reply_to = self._state.inbound_for_message(parent) if isinstance(parent, str) else None
+    def _forward(self, room: Room, message: Mapping[str, Any], reply_to: int | None) -> bool:
         fields = reply_fields(message, room.name, self._ctx.handle, reply_to)
         if fields is None:
             return True

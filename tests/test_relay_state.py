@@ -1,5 +1,6 @@
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -51,8 +52,8 @@ def test_delivery_lifecycle(state: RelayState) -> None:
         None,
         "cb_c",
     )
-    assert state.inbound_for_message("cb_c") == 1
-    assert state.inbound_for_message("cb_x") is None
+    assert state.inbound_for_message("cb_c", "ops") == 1
+    assert state.inbound_for_message("cb_x", "ops") is None
 
 
 def test_schedule_retry_and_failure_without_a_prior_row(state: RelayState) -> None:
@@ -118,7 +119,28 @@ def test_reopen_keeps_data(tmp_path: Path) -> None:
 def test_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "relay.sqlite"
     conn = sqlite3.connect(path)
-    conn.execute("PRAGMA user_version = 2")
+    conn.execute("PRAGMA user_version = 3")
     conn.close()
     with pytest.raises(RuntimeError, match="newer than supported"):
         RelayState(path)
+
+
+def test_upgrade_copies_existing_cursors_including_empty(tmp_path: Path) -> None:
+    path = tmp_path / "relay.sqlite"
+    initial = RelayState(path)
+    initial.set_cursor("g", "cb_1")
+    initial.set_cursor("empty", None)
+    initial.close()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE thread_cursor")
+        conn.execute("DROP TABLE reply_disposition")
+        conn.execute("DROP INDEX delivery_pending_post")
+        conn.execute("ALTER TABLE delivery DROP COLUMN recovery_started_at")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    upgraded = RelayState(path)
+    assert upgraded.thread_cursor("g") == Cursor("g", True, "cb_1")
+    assert upgraded.thread_cursor("empty") == Cursor("empty", True, None)
+    upgraded.set_cursor("g", "cb_2")
+    upgraded.set_thread_cursor("g", "cb_2")
+    upgraded.close()

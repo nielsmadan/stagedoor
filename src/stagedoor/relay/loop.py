@@ -37,7 +37,9 @@ class Relay:
     ) -> None:
         deps = replace(deps, env=child_env(deps.env, config))
         callboard = Callboard(config.relay, deps.runner, deps.env)
-        ctx = Context(config, state, deps, callboard, History(callboard, deps.paging), stopping)
+        ctx = Context(
+            config, state, deps, callboard, History(callboard, deps.paging, stopping), stopping
+        )
         self._ctx = ctx
         self.setup = GroupSetup(ctx)
         self.inbound = InboundDelivery(ctx, self.setup)
