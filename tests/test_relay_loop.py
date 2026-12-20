@@ -816,7 +816,7 @@ def test_marker_search_from_an_anchor_pages_forward(h: Harness) -> None:
     assert row.callboard_message_id == target["id"]
 
 
-def test_a_stop_between_messages_acks_only_what_was_delivered(h: Harness) -> None:
+def test_a_stop_between_messages_defers_ack_until_restart(h: Harness) -> None:
     ready(h)
     h.serve.pending = [inbound(7), inbound(8)]
 
@@ -826,9 +826,14 @@ def test_a_stop_between_messages_acks_only_what_was_delivered(h: Harness) -> Non
 
     relay = Relay(h.config, h.state, h.deps, delivered_one)
     relay.round()
-    assert h.serve.acked == [7]
+    assert h.serve.acked == []
     assert h.state.delivery(8) is None
     assert body_texts(h) == ["hello"]
+    restarted = Relay(h.config, h.state, h.deps, lambda: False)
+    restarted.setup.run()
+    restarted.inbound.run()
+    assert h.serve.acked == [7, 8]
+    assert body_texts(h) == ["hello", "hello"]
 
 
 def test_a_failed_join_leaves_every_room_unready(
@@ -1517,3 +1522,72 @@ def test_disposition_survives_both_observations_and_visibility_change(h: Harness
     assert h.state.cursor("tg-ops").last_message_id == reply["id"]
     assert [s["client_key"] for s in h.serve.sends].count(f"cb:{reply['id']}") == 1
     assert h.state.reply_disposed("tg-ops", reply["id"])
+
+
+def test_stop_during_permanent_rejection_parks_then_notifies_after_restart(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready(h)
+    h.serve.pending = [inbound(7)]
+    stopped = False
+    relay = Relay(h.config, h.state, h.deps, lambda: stopped)
+    relay.setup.run()
+
+    def reject(actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
+        nonlocal stopped
+        stopped = True
+        return error_run("screening_rejected", 1)
+
+    monkeypatch.setattr(h.callboard, "_group_send", reject)
+    relay.inbound.run()
+    row = h.state.delivery(7)
+    assert row is not None
+    assert (row.state, row.attempts) == ("failed", 1)
+    assert h.serve.acked == []
+    assert h.serve.sends == []
+    assert len(h.callboard.calls_of("group", "send")) == 1
+    h.state.close()
+    h.state = RelayState(h.state_path)
+    stopped = False
+    restarted = Relay(h.config, h.state, h.deps, lambda: stopped)
+    restarted.setup.run()
+    restarted.inbound.run()
+    assert len(h.callboard.calls_of("group", "send")) == 1
+    assert [s["client_key"] for s in h.serve.sends] == ["relay-notice:7"]
+    assert h.serve.acked == [7]
+
+
+def test_stop_during_transient_send_preserves_attempt_and_backoff_after_restart(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready(h)
+    h.serve.pending = [inbound(7)]
+    stopped = False
+    relay = Relay(h.config, h.state, h.deps, lambda: stopped)
+    relay.setup.run()
+    send = h.callboard._group_send
+
+    def transient_send(actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
+        nonlocal stopped
+        stopped = True
+        return error_run("store_unavailable", 1)
+
+    monkeypatch.setattr(h.callboard, "_group_send", transient_send)
+    relay.inbound.run()
+    row = h.state.delivery(7)
+    assert row is not None
+    assert (row.state, row.attempts, row.next_attempt_at) == ("sending", 1, "2026-12-10T14:02:05Z")
+    assert h.serve.acked == []
+    assert h.serve.sends == []
+    h.state.close()
+    h.state = RelayState(h.state_path)
+    stopped = False
+    monkeypatch.setattr(h.callboard, "_group_send", send)
+    restarted = Relay(h.config, h.state, h.deps, lambda: stopped)
+    restarted.setup.run()
+    restarted.inbound.run()
+    assert len(h.callboard.calls_of("group", "send")) == 1
+    h.clock.advance(5)
+    restarted.inbound.run()
+    assert len(h.callboard.calls_of("group", "send")) == 2
+    assert h.serve.acked == [7]

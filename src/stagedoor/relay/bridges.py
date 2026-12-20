@@ -112,7 +112,7 @@ def parse_envelope(run: CompletedRun) -> Envelope:
 
 @dataclass(frozen=True)
 class Outcome:
-    kind: Literal["delivered", "transient", "permanent"]
+    kind: Literal["delivered", "transient", "permanent", "stopped"]
     message_id: str | None = None
     error: str = ""
     needs_setup: bool = False

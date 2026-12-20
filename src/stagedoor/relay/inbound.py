@@ -95,7 +95,7 @@ class InboundDelivery:
             else:
                 held.add(msg.room)
                 acted = acted or step != "notify"
-        if acks:
+        if acks and not self._ctx.stopping():
             self._serve.call("inbound.ack", ids=acks)
             log.info("acked %d inbound message(s)", len(acks))
         return bool(messages) and not acted
@@ -126,7 +126,7 @@ class InboundDelivery:
                 f" as {outcome.message_id}" if outcome.message_id else "",
             )
             return True
-        if self._ctx.stopping():
+        if outcome.kind == "stopped":
             return False
         if outcome.needs_setup:
             self._setup.soon()
@@ -145,12 +145,14 @@ class InboundDelivery:
             try:
                 found = self._find_post(bridge.group, row.cursor_at_send, msg.id)
             except HistoryError as exc:
+                if self._ctx.stopping():
+                    return Outcome("stopped")
                 return Outcome("transient", error=str(exc), needs_setup=exc.code in SETUP_CODES)
             if found is not None:
                 log.info("inbound #%d: already posted as %s; not posting again", msg.id, found)
                 return Outcome("delivered", message_id=found)
             if self._ctx.stopping():
-                return Outcome("transient", error="stopped")
+                return Outcome("stopped")
         return self._post(msg, room, bridge)
 
     def _run_command(self, msg: InboundMessage, room: Room, bridge: CommandBridge) -> Outcome:
@@ -205,7 +207,7 @@ class InboundDelivery:
                 attempts,
                 outcome.error,
             )
-            return self._notice(msg, room)
+            return False if self._ctx.stopping() else self._notice(msg, room)
         delay = retry_delay(attempts)
         self._state.schedule_retry(msg, attempts, iso(now + timedelta(seconds=delay)), iso(now))
         log.warning(
