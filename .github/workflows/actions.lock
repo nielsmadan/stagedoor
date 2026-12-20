@@ -7,8 +7,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'extractions/setup-just@v4.0.0'
-    '.github/workflows/dependabot-auto-merge.yml':
-        - 'dependabot/fetch-metadata@v3.1.0'
+    '.github/workflows/dependabot-auto-merge.yml': []
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
@@ -43,11 +42,6 @@ dependencies:
         commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
-    'dependabot/fetch-metadata@v3.1.0':
-        ref: 'v3.1.0'
-        commit: 'sha1-25dd0e34f4fe68f24cc83900b1fe3fe149efef98'
-        owner_id: 27347476
-        repo_id: 371068214
     'extractions/setup-crate@0551596312d4008a6dfbc4d3c38fa20eaef46d2d':
         ref: 'v2.0.0'
         commit: 'sha1-0551596312d4008a6dfbc4d3c38fa20eaef46d2d'

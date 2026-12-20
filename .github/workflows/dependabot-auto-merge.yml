@@ -1,8 +1,6 @@
 name: Dependabot auto-merge
 
-on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+on: pull_request
 
 permissions:
   contents: write
@@ -11,30 +9,6 @@ permissions:
 jobs:
   auto-merge:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - id: metadata
-        uses: dependabot/fetch-metadata@v3.1.0
-      - if: contains(fromJSON('["version-update:semver-patch", "version-update:semver-minor"]'), steps.metadata.outputs.update-type)
-        run: |
-          set -euo pipefail
-          required=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE_REF" \
-            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.integration_id == 15368)] | length')
-          if [ "$required" -eq 0 ]; then
-            echo "Configure the required CI check ruleset before enabling auto-merge." >&2
-            exit 1
-          fi
-          if gh pr diff "$PR_URL" --name-only | grep -q '^\.github/workflows/'; then
-            echo "This update changes .github/workflows/, so it waits for a manual review."
-            exit 0
-          fi
-          if [ -n "$BOT_TOKEN" ]; then
-            GH_TOKEN="$BOT_TOKEN" gh pr review --approve "$PR_URL"
-          fi
-          gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BOT_TOKEN: ${{ secrets.QUANTUMCRAFTBOT_TOKEN }}
-          GH_TOKEN: ${{ secrets.QUANTUMCRAFTBOT_TOKEN || github.token }}
+    uses: nielsmadan/workflows/.github/workflows/dependabot-auto-merge.yml@9ee6763af98b8aec2d8e3138e6dd3ddd6c0de9f7
+    secrets:
+      QUANTUMCRAFTBOT_TOKEN: ${{ secrets.QUANTUMCRAFTBOT_TOKEN }}
