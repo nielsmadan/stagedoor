@@ -1,13 +1,23 @@
+import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from stagedoor.database import Database
 from stagedoor.model import InboundMessage
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-SCHEMA = """
+THREAD_CURSOR_SCHEMA = """CREATE TABLE thread_cursor (
+    "group" TEXT PRIMARY KEY,
+    initialized INTEGER NOT NULL,
+    last_message_id TEXT,
+    scan_message TEXT,
+    blocked_at TEXT,
+    main_blocked_at TEXT
+);"""
+
+SCHEMA = f"""
 CREATE TABLE delivery (
     inbound_id INTEGER PRIMARY KEY,
     room TEXT NOT NULL,
@@ -21,11 +31,13 @@ CREATE TABLE delivery (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX delivery_callboard_message ON delivery (callboard_message_id);
+CREATE INDEX delivery_pending_post ON delivery (room) WHERE state = 'sending' AND posted = 1;
 CREATE TABLE cursor (
     "group" TEXT PRIMARY KEY,
     initialized INTEGER NOT NULL,
     last_message_id TEXT
 );
+{THREAD_CURSOR_SCHEMA}
 CREATE TABLE reply_failures (
     callboard_message_id TEXT PRIMARY KEY,
     error TEXT NOT NULL,
@@ -80,6 +92,18 @@ class Cursor:
 class RelayState(Database):
     def __init__(self, path: Path) -> None:
         super().__init__(path, SCHEMA, SCHEMA_VERSION, "relay state")
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+            with self._transaction() as conn:
+                conn.execute(THREAD_CURSOR_SCHEMA)
+                conn.execute(
+                    "CREATE INDEX delivery_pending_post ON delivery (room) "
+                    "WHERE state = 'sending' AND posted = 1"
+                )
+                conn.execute(
+                    'INSERT INTO thread_cursor ("group", initialized, last_message_id) '
+                    'SELECT "group", initialized, last_message_id FROM cursor'
+                )
+                conn.execute("PRAGMA user_version = 2")
 
     def delivery(self, inbound_id: int) -> Delivery | None:
         row = self._conn.execute(
@@ -122,10 +146,11 @@ class RelayState(Database):
                 (callboard_message_id, at, inbound_id),
             )
 
-    def inbound_for_message(self, callboard_message_id: str) -> int | None:
+    def inbound_for_message(self, callboard_message_id: str, room: str) -> int | None:
         row = self._conn.execute(
-            "SELECT inbound_id FROM delivery WHERE callboard_message_id = ?",
-            (callboard_message_id,),
+            "SELECT inbound_id FROM delivery WHERE callboard_message_id = ? "
+            "AND state = 'delivered' AND room = ?",
+            (callboard_message_id, room),
         ).fetchone()
         return None if row is None else int(row[0])
 
@@ -145,6 +170,91 @@ class RelayState(Database):
                 "last_message_id = excluded.last_message_id",
                 (group, last_message_id),
             )
+            conn.execute(
+                'UPDATE thread_cursor SET main_blocked_at = NULL WHERE "group" = ?', (group,)
+            )
+
+    def initialize_cursors(self, group: str, main: str | None, thread: str | None) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                'INSERT INTO cursor ("group", initialized, last_message_id) VALUES (?, 1, ?) '
+                'ON CONFLICT("group") DO UPDATE SET initialized = 1, '
+                "last_message_id = excluded.last_message_id",
+                (group, main),
+            )
+            conn.execute(
+                'INSERT INTO thread_cursor ("group", initialized, last_message_id) VALUES (?, 1, ?) '
+                'ON CONFLICT("group") DO UPDATE SET initialized = 1, '
+                "last_message_id = excluded.last_message_id, scan_message = NULL, "
+                "blocked_at = NULL, main_blocked_at = NULL",
+                (group, thread),
+            )
+
+    def thread_cursor(self, group: str) -> Cursor:
+        row = self._conn.execute(
+            'SELECT initialized, last_message_id FROM thread_cursor WHERE "group" = ?', (group,)
+        ).fetchone()
+        if row is None:
+            return Cursor(group, initialized=False, last_message_id=None)
+        return Cursor(group, initialized=bool(row[0]), last_message_id=row[1])
+
+    def set_thread_cursor(self, group: str, last_message_id: str | None) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                'INSERT INTO thread_cursor ("group", initialized, last_message_id) VALUES (?, 1, ?) '
+                'ON CONFLICT("group") DO UPDATE SET initialized = 1, '
+                "last_message_id = excluded.last_message_id, scan_message = NULL, blocked_at = NULL",
+                (group, last_message_id),
+            )
+
+    def thread_scan(self, group: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            'SELECT scan_message FROM thread_cursor WHERE "group" = ?', (group,)
+        ).fetchone()
+        return None if row is None or row[0] is None else json.loads(row[0])
+
+    def set_thread_scan(self, group: str, message: dict[str, Any]) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                'UPDATE thread_cursor SET scan_message = ? WHERE "group" = ?',
+                (json.dumps(message), group),
+            )
+
+    def clear_thread_scan(self, group: str) -> None:
+        with self._transaction() as conn:
+            conn.execute('UPDATE thread_cursor SET scan_message = NULL WHERE "group" = ?', (group,))
+
+    def thread_blocked_at(self, group: str) -> str | None:
+        row = self._conn.execute(
+            'SELECT blocked_at FROM thread_cursor WHERE "group" = ?', (group,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def set_thread_blocked_at(self, group: str, at: str | None) -> None:
+        with self._transaction() as conn:
+            conn.execute('UPDATE thread_cursor SET blocked_at = ? WHERE "group" = ?', (at, group))
+
+    def main_blocked_at(self, group: str) -> str | None:
+        row = self._conn.execute(
+            'SELECT main_blocked_at FROM thread_cursor WHERE "group" = ?', (group,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def set_main_blocked_at(self, group: str, at: str | None) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                'UPDATE thread_cursor SET main_blocked_at = ? WHERE "group" = ?', (at, group)
+            )
+
+    def pending_post(self, room: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM delivery WHERE room = ? AND state = 'sending' "
+                "AND posted = 1 LIMIT 1",
+                (room,),
+            ).fetchone()
+            is not None
+        )
 
     def record_reply_failure(self, callboard_message_id: str, error: str, at: str) -> None:
         with self._transaction() as conn:

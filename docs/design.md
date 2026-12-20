@@ -24,7 +24,9 @@ A room binds to several agents, and every inbound message rings all of them. The
 
 The `callboard` bridge is the default for agent fleets. Messages land in stored group history that other tools can read, agents reply the way they already talk to each other, and long messages arrive as callboard doorbells rather than being pushed into a prompt. The `command` bridge keeps stagedoor usable without callboard. Its argv substitutes only `{room}`, and the message travels on stdin, so no message text ever reaches a command line.
 
-Replies come back from callboard only, and only from group messages. DMs to the relay's handle are logged and ignored.
+Replies come back from callboard only, and only from group messages. DMs to the relay's handle are logged and ignored. The relay polls ordinary history and `--replies-to` its configured handle with separate durable cursors. The second stream only forwards direct replies whose parent maps to a delivered inbound message in the same room. On Callboard 0.3.0, mapped replies also appear in ordinary history; both streams use the same message key so serve deduplicates them. Each stream is ordered, but their interleaving is not guaranteed. Initial backward discovery persists its progress across bounded polling rounds.
+
+Migration seeds the filtered cursor from the existing group cursor, so a 0.4.0 reply hidden before that cursor can be missed and needs manual inspection. An unmapped reply waits while a posted inbound delivery in the room may be recovering, for at most 10 minutes from first observation; after that it is skipped with a warning. A missing cursor is independently reinitialized at the latest available message.
 
 ## Delivery rules
 
@@ -40,7 +42,7 @@ These hold every change to `serve`, the store, or the relay together:
 
 - **Approvals do not go through the relay or callboard.** A relayed message can be forged by anything that can act as the relay's handle. An approval gate needs `serve` running as its own user and an interface agents cannot open. That is a separate piece of work, built on the service-user split above.
 - **Signal handlers stay lock-free.** A handler that takes a lock (for example `threading.Event.set()`) deadlocks when a second signal lands inside it, which is exactly what `uv run` forwarding plus a direct `kill` produces. The relay's handler only sets a flag and wakes its sleep through `signal.set_wakeup_fd`. Serve uses asyncio's signal handlers.
-- **Schema versions.** Both SQLite files carry `user_version = 1`. Before the first release, schema changes are made in place. After it, every change bumps the version and ships a migration, and a newer file is refused.
+- **Schema versions.** Both SQLite files carry a schema version. After the first release, every schema change bumps the version and ships a migration, and a newer file is refused.
 - **A second channel kind brings its own seam.** Telegram is wired by name in config, serve and the store. Factor the channel interface out when the second kind arrives, not before.
 - **Known limits, accepted for now.**
   - Serve hands out the oldest 50 undelivered messages, so 50 or more pending messages in one failing room delay other rooms until they are parked.

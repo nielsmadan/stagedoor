@@ -34,7 +34,7 @@ Telegram topic                         agents
      |  stagedoor send <room> "text"
 ```
 
-Inbound: you type in a topic, serve stores the message, relay delivers it to the bridge, and only then acknowledges it. Outbound: `stagedoor send` asks serve to post. A message forwarded into the chat, or sent through another bot, is relayed with `(forwarded)` or `(via bot)` after the sender's name. A reply posted in a room's callboard group by anyone but the relay is sent to the topic as `<member>: text`, threaded to the relayed message when the agent's callboard reply points at it, and unthreaded otherwise.
+Inbound: you type in a topic, serve stores the message, relay delivers it to the bridge, and only then acknowledges it. Outbound: `stagedoor send` asks serve to post. A message forwarded into the chat, or sent through another bot, is relayed with `(forwarded)` or `(via bot)` after the sender's name. A group post visible in Callboard history is sent to the topic as `<member>: text`. A direct reply to a retained relayed message is threaded to that message; replies from the relay itself are ignored. Callboard 0.4.0 hides other threads from the group history, while 0.3.0 includes them as unthreaded posts.
 
 ## Install
 
@@ -158,6 +158,8 @@ Error codes from `send` on stderr: `bad_request`, `unknown_room`, `send_failed`,
 The `command` bridge gets one JSON object on stdin with `id`, `channel`, `room`, `sender_id`, `sender_name`, `text`, `platform_message_id`, `sent_at` and `received_at`. Exit 0 means delivered. Any other exit, or running longer than 60 seconds, is a failed attempt.
 
 **A failed delivery is retried** with backoff from 5 seconds up to 5 minutes. After 5 attempts, or at once on a permanent error, the message is parked and the relay posts a notice in the room: `Could not deliver #N to callboard`.
+
+**Reply history on upgrade.** The relay resumes its new thread cursor from the existing group cursor. Replies that Callboard 0.4.0 had already hidden before that cursor may have been missed; check the affected Callboard threads manually. A fresh group starts at the latest existing messages and does not replay its prior history. The group and thread streams each keep their own order, but their messages can arrive in a different order relative to one another. When a parent may still be recovering from an interrupted inbound delivery, the relay waits up to 10 minutes before skipping an unmapped thread reply; it logs the skip. Mapping records are kept for 30 days.
 
 **A callboard room needs a joined member.** The relay posts into callboard as a human handle (`relay.callboard_handle`, joined by the relay itself). `group create` needs at least one member who has joined callboard. A room whose members have not joined stays inactive: its messages are retried, parked after 5 attempts, and a notice is posted in the room. The relay rechecks every few minutes and adds members who join later.
 

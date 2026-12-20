@@ -87,6 +87,7 @@ class FakeCallboard:
     canned: dict[str, list[CompletedRun]] = field(default_factory=dict)
     commands: list[Call] = field(default_factory=list)
     command_results: list[CompletedRun] = field(default_factory=list)
+    hide_threads: bool = False
     timeouts_after_post: int = 0
     counter: int = 0
 
@@ -215,7 +216,8 @@ class FakeCallboard:
         refused = self._refusal(actor, group)
         if refused is not None:
             return refused
-        message = self.post(f"group:{group}", actor or "", stdin or "")
+        _, flags = self._flags(rest)
+        message = self.post(f"group:{group}", actor or "", stdin or "", flags.get("--reply-to"))
         if self.timeouts_after_post:
             self.timeouts_after_post -= 1
             return CompletedRun(-9, "", "", True)
@@ -228,6 +230,11 @@ class FakeCallboard:
             return refused
         pool = [m for m in self.messages if m["conversation_id"] == positional[0]]
         ids = [m["id"] for m in pool]
+        if "--replies-to" in flags:
+            parents = {m["id"] for m in self.messages if m["sender"] == flags["--replies-to"]}
+            pool = [m for m in pool if m["parent_id"] in parents]
+        elif self.hide_threads:
+            pool = [m for m in pool if m["parent_id"] is None]
         if "--from" in flags:
             pool = [m for m in pool if m["sender"] == flags["--from"]]
         limit = int(flags.get("--limit", "20"))
@@ -277,6 +284,7 @@ class FakeServe:
     acked: list[int] = field(default_factory=list)
     sends: list[dict[str, Any]] = field(default_factory=list)
     send_errors: list[BaseException] = field(default_factory=list)
+    completed_keys: set[str] = field(default_factory=set)
     send_warnings: list[str] = field(default_factory=list)
     pending_calls: list[dict[str, Any]] = field(default_factory=list)
     down: int = 0
@@ -297,9 +305,14 @@ class FakeServe:
             self.acked.extend(fresh)
             return {"ok": True, "acked": len(fresh)}
         assert op == "send"
+        key = fields.get("client_key")
+        if isinstance(key, str) and key in self.completed_keys:
+            return {"ok": True, "id": 1, "warnings": []}
         self.sends.append(fields)
         if self.send_errors:
             raise self.send_errors.pop(0)
+        if isinstance(key, str):
+            self.completed_keys.add(key)
         return {
             "ok": True,
             "id": len(self.sends),

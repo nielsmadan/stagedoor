@@ -106,7 +106,7 @@ def test_setup_delivery_reply_crash_and_dms_against_real_callboard(
             "reply_to": 7,
         }
     ]
-    assert live.state.cursor("tg-ops").last_message_id == reply["message"]["id"]
+    assert live.state.thread_cursor("tg-ops").last_message_id == reply["message"]["id"]
 
     live.state.mark_sending(inbound(8), reply["message"]["id"], "2026-12-10T14:05:00Z")
     cb(
@@ -191,3 +191,9 @@ def test_the_fake_callboard_answers_like_the_real_one(
     assert page(run(*history, "1", "--before", ids[2])) == (["2"], True)
     assert run(*history, "1", "--after", "cb_00000000dead").code == "message_not_found"
     assert run("history", "group:tg-x", "--as", "outsider").code == "not_a_member"
+    reply = run("group", "send", "tg-x", "--reply-to", ids[0], "--as", "alice", stdin="thread")
+    assert reply.ok
+    assert page(run(*history, "1", "--after", ids[1], "--replies-to", "telegram")) == (
+        ["thread"],
+        False,
+    )

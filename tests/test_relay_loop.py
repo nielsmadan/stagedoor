@@ -2,6 +2,7 @@ import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -461,21 +462,22 @@ def test_replies_are_forwarded_with_sender_key_and_mapped_reply_to(h: Harness) -
     reply = h.callboard.post("group:tg-ops", "builder-1", "on it", parent=posted["id"])
     loose = h.callboard.post("group:tg-ops", "reviewer-1", "me too", parent="cb_00000000ffff")
     h.relay.replies.run()
-    assert h.serve.sends == [
-        {
+    assert len(h.serve.sends) == 2
+    assert {s["client_key"]: s for s in h.serve.sends} == {
+        f"cb:{reply['id']}": {
             "room": "ops",
             "text": "on it",
             "sender": "builder-1",
             "client_key": f"cb:{reply['id']}",
             "reply_to": 7,
         },
-        {
+        f"cb:{loose['id']}": {
             "room": "ops",
             "text": "me too",
             "sender": "reviewer-1",
             "client_key": f"cb:{loose['id']}",
         },
-    ]
+    }
     assert h.state.cursor("tg-ops").last_message_id == loose["id"]
     polls = h.callboard.calls_of("history")
     assert all(c.env == {"PATH": "/bin", "CALLBOARD_TRACE": "off"} for c in polls)
@@ -1022,3 +1024,211 @@ def test_a_crash_before_posting_from_an_anchor_posts_once(h: Harness) -> None:
     h.relay.inbound.run()
     assert [m["body"] for m in h.callboard.group_messages("tg-ops")] == ["before", OPS_BODY]
     assert h.serve.acked == [7]
+
+
+def test_hidden_threads_are_filtered_and_paged_independently(build: Callable[..., Harness]) -> None:
+    board = FakeCallboard(
+        participants={"builder-1": "agent", "reviewer-1": "agent", "alice": "human"},
+        hide_threads=True,
+    )
+    h = build(board, paging=Paging(limit=1, max_pages=2))
+    ready(h)
+    h.serve.pending = [inbound(7)]
+    h.relay.inbound.run()
+    parent = board.group_messages("tg-ops")[0]
+    board.post("group:tg-ops", "builder-1", "main")
+    reply1 = board.post("group:tg-ops", "builder-1", "one", parent=parent["id"])
+    other = board.post("group:tg-ops", "reviewer-1", "other")
+    board.post("group:tg-ops", "builder-1", "private", parent=other["id"])
+    board.post("group:tg-ops", "telegram", "echo", parent=parent["id"])
+    reply2 = board.post("group:tg-ops", "builder-1", "two", parent=parent["id"])
+    for _ in range(6):
+        h.relay.replies.run()
+    assert [s["text"] for s in h.serve.sends] == ["main", "other", "one", "two"]
+    assert [s["reply_to"] for s in h.serve.sends if "reply_to" in s] == [7, 7]
+    assert h.state.thread_cursor("tg-ops").last_message_id == reply2["id"]
+    assert h.state.thread_scan("tg-ops") is None
+    assert h.state.cursor("tg-ops").last_message_id == other["id"]
+    assert reply1["id"] != reply2["id"]
+
+
+def test_pending_mapping_holds_filtered_stream_but_not_main_and_expires(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    h.state.mark_sending(inbound(7), None, "2026-12-10T14:02:00Z")
+    own = h.callboard.post("group:tg-ops", "telegram", "unmapped")
+    h.callboard.post("group:tg-ops", "builder-1", "unknown reply", parent=own["id"])
+    h.callboard.post("group:tg-ops", "builder-1", "main")
+    h.relay.replies.run()
+    assert [s["text"] for s in h.serve.sends] == ["main"]
+    assert h.state.thread_cursor("tg-ops").last_message_id is None
+    h.clock.advance(540)
+    h.state.touch(7, "2026-12-10T14:11:00Z")
+    h.clock.advance(61)
+    h.relay.replies.run()
+    assert [s["text"] for s in h.serve.sends] == ["main"]
+    assert "skipping unmapped reply" in caplog.text
+    assert h.state.thread_cursor("tg-ops").last_message_id is not None
+
+
+def test_pending_parent_is_forwarded_after_mapping_recovery(h: Harness) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    h.state.mark_sending(inbound(7), None, "2026-12-10T14:02:00Z")
+    parent = h.callboard.post("group:tg-ops", "telegram", "recoverable")
+    reply = h.callboard.post("group:tg-ops", "builder-1", "answer", parent=parent["id"])
+    h.relay.replies.run()
+    assert h.serve.sends == []
+    h.state.mark_delivered(7, parent["id"], "2026-12-10T14:02:00Z")
+    h.relay.replies.run()
+    assert h.serve.sends == [
+        {
+            "room": "ops",
+            "text": "answer",
+            "sender": "builder-1",
+            "client_key": f"cb:{reply['id']}",
+            "reply_to": 7,
+        }
+    ]
+
+
+def test_filtered_reply_after_crash_uses_same_deduplication_key(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    h.serve.pending = [inbound(7)]
+    h.relay.inbound.run()
+    parent = h.callboard.group_messages("tg-ops")[0]
+    reply = h.callboard.post("group:tg-ops", "builder-1", "on it", parent=parent["id"])
+    original_call = h.serve.call
+    delivered: dict[str, dict[str, Any]] = {}
+
+    def deduplicated(op: str, **fields: Any) -> dict[str, Any]:
+        if op == "send" and fields["client_key"] in delivered:
+            return {"ok": True, "id": 1, "warnings": []}
+        result = original_call(op, **fields)
+        if op == "send":
+            delivered[fields["client_key"]] = fields
+        return result
+
+    monkeypatch.setattr(h.serve, "call", deduplicated)
+    save_cursor = h.state.set_thread_cursor
+
+    def crash(group: str, message_id: str | None) -> None:
+        raise RuntimeError("crash before checkpoint")
+
+    monkeypatch.setattr(h.state, "set_thread_cursor", crash)
+    with pytest.raises(RuntimeError, match="crash before checkpoint"):
+        h.relay.replies.run()
+    monkeypatch.setattr(h.state, "set_thread_cursor", save_cursor)
+    restarted = Relay(h.config, h.state, h.deps, lambda: False)
+    restarted.setup.run()
+    restarted.replies.run()
+    assert list(delivered) == [f"cb:{reply['id']}"]
+    assert delivered[f"cb:{reply['id']}"]["reply_to"] == 7
+    assert h.state.thread_cursor("tg-ops").last_message_id == reply["id"]
+
+
+def test_legacy_history_waits_for_pending_parent_before_forwarding(h: Harness) -> None:
+    ready(h)
+    h.state.mark_sending(inbound(7), None, "2026-12-10T14:02:00Z")
+    parent = h.callboard.post("group:tg-ops", "telegram", "recoverable")
+    reply = h.callboard.post("group:tg-ops", "builder-1", "answer", parent=parent["id"])
+    h.relay.replies.run()
+    assert h.serve.sends == []
+    h.state.mark_delivered(7, parent["id"], "2026-12-10T14:02:00Z")
+    h.relay.replies.run()
+    assert h.serve.sends == [
+        {
+            "room": "ops",
+            "text": "answer",
+            "sender": "builder-1",
+            "client_key": f"cb:{reply['id']}",
+            "reply_to": 7,
+        }
+    ]
+
+
+def test_legacy_history_keeps_replies_to_previous_relay_handle(h: Harness) -> None:
+    ready(h)
+    h.state.mark_sending(inbound(7), None, "2026-12-10T14:02:00Z")
+    parent = h.callboard.post("group:tg-ops", "old-relay", "old post")
+    h.state.mark_delivered(7, parent["id"], "2026-12-10T14:02:00Z")
+    reply = h.callboard.post("group:tg-ops", "builder-1", "answer", parent=parent["id"])
+    h.relay.replies.run()
+    assert [s for s in h.serve.sends if s["client_key"] == f"cb:{reply['id']}"] == [
+        {
+            "room": "ops",
+            "text": "answer",
+            "sender": "builder-1",
+            "reply_to": 7,
+            "client_key": f"cb:{reply['id']}",
+        }
+    ]
+
+
+def test_unmapped_ignored_echo_does_not_hold_valid_reply(h: Harness) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    h.state.mark_sending(inbound(8), None, "2026-12-10T14:02:00Z")
+    unknown = h.callboard.post("group:tg-ops", "telegram", "unknown")
+    h.callboard.post("group:tg-ops", "telegram", "echo", parent=unknown["id"])
+    h.state.mark_sending(inbound(7), None, "2026-12-10T14:02:00Z")
+    parent = h.callboard.post("group:tg-ops", "telegram", "known")
+    h.state.mark_delivered(7, parent["id"], "2026-12-10T14:02:00Z")
+    reply = h.callboard.post("group:tg-ops", "builder-1", "answer", parent=parent["id"])
+    for _ in range(2):
+        h.relay.replies.run()
+    assert [s["client_key"] for s in h.serve.sends] == [f"cb:{reply['id']}"]
+
+
+def test_quiet_filtered_stream_moves_safe_watermark(h: Harness) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    first = h.callboard.post("group:tg-ops", "builder-1", "ordinary")
+    h.relay.replies.run()
+    assert h.state.thread_cursor("tg-ops").last_message_id == first["id"]
+    h.serve.pending = [inbound(7)]
+    h.relay.inbound.run()
+    parent = h.callboard.group_messages("tg-ops")[-1]
+    reply = h.callboard.post("group:tg-ops", "builder-1", "answer", parent=parent["id"])
+    h.relay.replies.run()
+    assert h.serve.sends[-1]["client_key"] == f"cb:{reply['id']}"
+    assert h.serve.sends[-1]["reply_to"] == 7
+
+
+def test_stop_during_initial_thread_scan_does_not_checkpoint_watermark(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    h.callboard.post("group:tg-ops", "builder-1", "main")
+    stopped = False
+    relay = Relay(h.config, h.state, h.deps, lambda: stopped)
+    relay.setup.run()
+    original_next = relay.replies._next_page
+
+    def interrupted(group: str, cursor: str | None, *, thread: bool, budget: int) -> Any:
+        nonlocal stopped
+        if thread:
+            stopped = True
+        return original_next(group, cursor, thread=thread, budget=budget)
+
+    monkeypatch.setattr(relay.replies, "_next_page", interrupted)
+    relay.replies.run()
+    assert h.state.thread_cursor("tg-ops").last_message_id is None
+
+
+def test_filtered_reply_to_other_room_mapping_is_not_forwarded(h: Harness) -> None:
+    h.callboard.hide_threads = True
+    ready(h)
+    other = replace(inbound(7), room="lab")
+    h.state.mark_sending(other, None, "2026-12-10T14:02:00Z")
+    parent = h.callboard.post("group:tg-lab", "telegram", "other room")
+    h.state.mark_delivered(7, parent["id"], "2026-12-10T14:02:00Z")
+    h.callboard.post("group:tg-ops", "builder-1", "private", parent=parent["id"])
+    h.relay.replies.run()
+    assert h.serve.sends == []
