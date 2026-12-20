@@ -80,10 +80,14 @@ class GroupSetup:
     def init_cursors(self, group: str) -> bool:
         try:
             main = self._history.latest(group)
-            thread = self._history.latest(group, replies_to=self._handle)
         except HistoryError as exc:
             log.warning("%s; reply cursor not initialized", exc)
             return False
+        try:
+            thread = self._history.latest(group, replies_to=self._handle)
+        except HistoryError as exc:
+            log.warning("%s; starting filtered history at the main boundary", exc)
+            thread = main
         self._state.initialize_cursors(group, main, thread)
         return True
 

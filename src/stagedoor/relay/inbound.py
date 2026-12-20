@@ -126,6 +126,8 @@ class InboundDelivery:
                 f" as {outcome.message_id}" if outcome.message_id else "",
             )
             return True
+        if self._ctx.stopping():
+            return False
         if outcome.needs_setup:
             self._setup.soon()
         return self._failed(msg, room, row, outcome)
@@ -147,6 +149,8 @@ class InboundDelivery:
             if found is not None:
                 log.info("inbound #%d: already posted as %s; not posting again", msg.id, found)
                 return Outcome("delivered", message_id=found)
+            if self._ctx.stopping():
+                return Outcome("transient", error="stopped")
         return self._post(msg, room, bridge)
 
     def _run_command(self, msg: InboundMessage, room: Room, bridge: CommandBridge) -> Outcome:

@@ -73,11 +73,20 @@ class ReplyForwarder:
                 if self._ctx.stopping():
                     return
                 for message in page.messages:
-                    if self._ctx.stopping() or not self._process_message(
-                        room, group, message, thread=thread
-                    ):
+                    if self._ctx.stopping():
                         return
-                    set_cursor(group, str(message["id"]))
+                    message_id = str(message["id"])
+                    disposed = self._state.reply_disposed(group, message_id)
+                    processed, terminal = (
+                        (True, True)
+                        if disposed
+                        else self._process_message(room, group, message, thread=thread)
+                    )
+                    if not processed:
+                        return
+                    self._state.checkpoint_reply(
+                        group, message_id, thread=thread, terminal=terminal
+                    )
                 if not page.more or not page.messages:
                     if (
                         thread
@@ -93,10 +102,10 @@ class ReplyForwarder:
 
     def _process_message(
         self, room: Room, group: str, message: Mapping[str, Any], *, thread: bool
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         sender, body = message.get("sender"), message.get("body")
         if sender == self._ctx.handle or not isinstance(body, str) or not body.strip():
-            return True
+            return True, False
         parent = message.get("parent_id")
         mapped = (
             self._state.inbound_for_message(parent, room.name) if isinstance(parent, str) else None
@@ -106,23 +115,15 @@ class ReplyForwarder:
             and (thread or isinstance(parent, str))
             and self._hold_unmapped(room.name, group, str(message["id"]), thread=thread)
         ):
-            return False
+            return False, False
         if thread and mapped is None:
-            return True
-        return self._forward(room, message, mapped)
+            return True, False
+        completed = self._forward(room, message, mapped)
+        return completed, completed and isinstance(parent, str)
 
     def _hold_unmapped(self, room: str, group: str, message_id: str, *, thread: bool) -> bool:
         since = iso(self._ctx.deps.clock() - timedelta(minutes=10))
-        get = self._state.thread_blocked_at if thread else self._state.main_blocked_at
-        set_blocked = (
-            self._state.set_thread_blocked_at if thread else self._state.set_main_blocked_at
-        )
-        blocked_at = get(group)
-        pending = self._state.pending_post(room)
-        if pending and blocked_at is None:
-            set_blocked(group, self._ctx.now())
-            return True
-        if pending and blocked_at is not None and blocked_at >= since:
+        if self._state.pending_post(room, since):
             return True
         if thread:
             log.warning("group %s: skipping unmapped reply %s", group, message_id)

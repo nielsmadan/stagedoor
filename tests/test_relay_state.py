@@ -133,18 +133,14 @@ def test_upgrade_copies_existing_cursors_including_empty(tmp_path: Path) -> None
     initial.close()
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TABLE thread_cursor")
+        conn.execute("DROP TABLE reply_disposition")
         conn.execute("DROP INDEX delivery_pending_post")
+        conn.execute("ALTER TABLE delivery DROP COLUMN recovery_started_at")
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
     upgraded = RelayState(path)
     assert upgraded.thread_cursor("g") == Cursor("g", True, "cb_1")
     assert upgraded.thread_cursor("empty") == Cursor("empty", True, None)
-    upgraded.set_main_blocked_at("g", AT)
-    assert upgraded.main_blocked_at("g") == AT
-    upgraded.set_thread_blocked_at("g", AT)
-    assert upgraded.thread_blocked_at("g") == AT
     upgraded.set_cursor("g", "cb_2")
     upgraded.set_thread_cursor("g", "cb_2")
-    assert upgraded.main_blocked_at("g") is None
-    assert upgraded.thread_blocked_at("g") is None
     upgraded.close()
