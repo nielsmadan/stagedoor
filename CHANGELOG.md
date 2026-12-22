@@ -6,6 +6,16 @@ User-facing changes to stagedoor. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.2.0 - 2026-12-22
+
+### Features
+
+- Report repeated keys and the actual room in send results (#2)
+
+### Fixes
+
+- Forward replies to relayed posts (#4)
+
 ## 0.1.0 - 2026-12-11
 
 ### Features
