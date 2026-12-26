@@ -52,22 +52,25 @@ For the `callboard` bridge, `callboard` and `bellhop` must be on the `PATH` of t
 
 1. In Telegram, message BotFather, send `/newbot`, and keep the token it gives you.
 2. Create a group, turn on Topics in its settings (this makes it a forum), and add the bot.
-3. Make the bot an **administrator**. With privacy mode on, a bot that is not an admin never sees plain messages in topics. `stagedoor doctor` checks this.
-4. Create one topic per room.
-5. Put the token in an env file that only you can read, for example `~/.config/stagedoor/secrets.env`:
+3. Make the bot an **administrator**. With privacy mode on, a bot that is not an admin never sees plain messages in topics. Grant **Manage Topics** (`can_manage_topics`) if you want `stagedoor create-topic` to create topics for you. `stagedoor doctor` checks both.
+4. Put the token in an env file that only you can read, for example `~/.config/stagedoor/secrets.env`:
 
    ```
    STAGEDOOR_TELEGRAM_TOKEN=123456:example-token
    ```
 
-6. Find the IDs. **Stop serve first.** Telegram allows one poller per token, and a second one conflicts with serve. Post a message in each topic, then read the pending updates without an offset, so nothing is confirmed:
+5. Find `chat_id` and your user ID for `allowed_user_ids` on first setup. Write a minimal config with `chat_id = 0` and `allowed_user_ids = []` (no rooms yet), start `stagedoor serve`, and post one message in the group (not as an anonymous admin). Then run:
 
    ```sh
-   set -a; . ~/.config/stagedoor/secrets.env; set +a
-   curl -s "https://api.telegram.org/bot${STAGEDOOR_TELEGRAM_TOKEN}/getUpdates"
+   stagedoor status --ids
    ```
 
-   In each update, `message.chat.id` is the `chat_id` (a supergroup's is negative and starts `-100`), `message.message_thread_id` is the room's `topic_id` (a message in General has none), and `message.from.id` is a user ID for `allowed_user_ids`. Do not paste the token or this output anywhere public. The token is in the URL, so other users on the machine can see it in `ps` while `curl` runs.
+   The `unknown_chat` drop line shows `last chat <chat_id>, sender <user_id>` (a supergroup's `chat_id` is negative and starts `-100`). Put those into `config.toml` and restart `serve`.
+
+6. Create topics and get their `topic_id` values:
+
+   - **With `can_manage_topics`:** run `stagedoor create-topic ROOM --channel CHANNEL` (or `stagedoor create-topic ROOM` to recreate a lost topic for an already-configured room). It prints the new topic number and the `topic_id = N` line to add under `[rooms.ROOM]`.
+   - **By hand in Telegram:** create a topic, post a message in it while `serve` is running, and run `stagedoor status`. The `unknown_room` drop line shows `(last topic N)`. You do not need to stop `serve` or call Telegram's `getUpdates` directly.
 
 ## Configuration
 
@@ -116,12 +119,13 @@ Top level:
 ## Commands
 
 ```
-stagedoor serve  [--config PATH]
-stagedoor relay  [--config PATH]
-stagedoor send   ROOM [TEXT] [--silent] [--from LABEL] [--reply-to ID] [--key KEY] [--json] [--config PATH]
-stagedoor status [--json] [--config PATH]
-stagedoor rooms  [--json] [--config PATH]
-stagedoor doctor [--config PATH]
+stagedoor serve        [--config PATH]
+stagedoor relay        [--config PATH]
+stagedoor send         ROOM [TEXT] [--silent] [--from LABEL] [--reply-to ID] [--key KEY] [--json] [--config PATH]
+stagedoor status       [--ids] [--json] [--config PATH]
+stagedoor rooms        [--json] [--config PATH]
+stagedoor create-topic ROOM [--title TITLE] [--channel CHANNEL] [--json] [--config PATH]
+stagedoor doctor       [--config PATH]
 stagedoor --version
 ```
 
@@ -131,21 +135,23 @@ stagedoor --version
 
 **send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; longer than 4096 is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the text with `LABEL: `. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`. When a repeated `--key` returns the earlier result and nothing is sent, it prints `already sent ID to ROOM (repeated --key; nothing sent)`. In both lines `ROOM` is the room the message went to, which for a repeated key can differ from the room you named; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
 
-**status** shows each channel's last poll and last error, the count of inbound messages not yet acknowledged, drops today by reason, and outbound sends in a problem state.
+**status** shows each channel's last poll and last error, the count of inbound messages not yet acknowledged, drops today by reason (including the topic number of the last dropped message when one is present), and outbound sends in a problem state. Pass `--ids` to also show the last dropped chat and sender IDs; `serve` omits chat and sender IDs unless `--ids` is requested.
 
 **rooms** lists the configured rooms: name, channel, topic, bridge. It reads the config only and does not need serve.
 
-**doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, and serve answers. It prints `ok` or `FAIL` per check.
+**create-topic** creates a Telegram forum topic for a room and prints its topic number and the `topic_id = N` config line to add; it never edits the config file. A configured room uses its own channel (passing a different `--channel` is an error); an unconfigured room requires `--channel`. The topic title defaults to `ROOM` and can be overridden with `--title` (1–128 characters). If a configured room already has a `topic_id` whose topic still exists, `create-topic` refuses; if existence cannot be determined, it warns and proceeds. It never retries automatically: if the response is lost, it warns that the topic may have been created and to check the chat before trying again.
 
-With `--json`, `send`, `status` and `rooms` print JSON on stdout. `send` prints `ok`, `id`, `room` (the room the message went to), `repeated` (`true` when a repeated `--key` returned the earlier result and nothing was sent), `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
+**doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator (and warns if it lacks `can_manage_topics`), each channel with topic rooms is a forum and its configured topics still exist, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, and serve answers. It prints `ok`, `WARN` or `FAIL` per check (`WARN` does not fail `doctor`). To check whether a topic still exists without posting a visible message, `doctor` calls `copyMessages` with a non-existent source (`from_chat_id = 0`, `message_ids = [1]`), first running a control probe against an impossible topic number; if the control probe does not answer `message thread not found`, `doctor` emits one warning for the channel and reports no room as present or lost. This topic probe rests on undocumented Telegram Bot API validation order and has not been verified against the live Telegram service.
+
+With `--json`, `send`, `status`, `rooms` and `create-topic` print JSON on stdout. `send` prints `ok`, `id`, `room` (the room the message went to), `repeated` (`true` when a repeated `--key` returned the earlier result and nothing was sent), `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count), `last_drops_today` (channel, then reason, then `{"topic_id"}` — plus `chat_id` and `sender_id` only with `--ids`) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). `create-topic` prints `ok`, `room`, `channel`, `title`, `topic_id`, `config_line` and `warnings` (or `{"ok": false, "error": {"message", "uncertain"}}` on failure). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | The operation failed. For `send`: `send_failed`, `send_uncertain`, `busy` or `internal`. For `status`: serve unreachable or returned an error. For `doctor`: any check failed or the config does not parse. For `serve` and `relay`: another instance is running; serve also exits 1 when it cannot listen on the socket. |
-| 2 | Usage or config error: bad arguments, empty text, an invalid config, or `bad_request` from serve. |
+| 1 | The operation failed. For `send`: `send_failed`, `send_uncertain`, `busy` or `internal`. For `status`: serve unreachable or returned an error. For `create-topic`: Telegram refused or failed, or the configured room's topic already exists. For `doctor`: any check failed or the config does not parse. For `serve` and `relay`: another instance is running; serve also exits 1 when it cannot listen on the socket. |
+| 2 | Usage or config error: bad arguments, empty text, an invalid config, missing token or env file for `create-topic`, or `bad_request` from serve. |
 | 3 | `send` only: `unknown_room`. |
 | 4 | `send` only: serve is not reachable on the socket. |
 
