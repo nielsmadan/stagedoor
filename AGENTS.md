@@ -33,7 +33,7 @@ curtains and never edited by hand.
 
 ## Layout
 
-- `src/stagedoor/cli.py`: argument parsing and the `send`, `status`, `rooms`, `doctor` commands.
+- `src/stagedoor/cli.py`: argument parsing and the `send`, `status`, `rooms`, `create-topic`, `doctor` commands.
 - `src/stagedoor/serve.py`, `store.py`, `telegram.py`: the token-holding process, its SQLite store
   and the Telegram client.
 - `src/stagedoor/relay/`: the relay loop, bridges, callboard history lookup and its own state.

@@ -163,6 +163,19 @@ def test_drop_counts_upsert_and_keep_last_ids(store: Store, tmp_path: Path) -> N
         "2026-12-10": {"home": {"edited": 2, "service": 1}},
         "2026-12-11": {"home": {"edited": 1}},
     }
+    assert store.status()["last_drops"] == {
+        "2026-12-10": {
+            "home": {
+                "edited": {"chat_id": -2, "topic_id": 7, "sender_id": 222},
+                "service": {"chat_id": -1001234567890, "topic_id": None, "sender_id": 111111111},
+            }
+        },
+        "2026-12-11": {
+            "home": {
+                "edited": {"chat_id": -1001234567890, "topic_id": None, "sender_id": 111111111}
+            }
+        },
+    }
     with closing(sqlite3.connect(db_path(tmp_path))) as conn:
         row = conn.execute(
             "SELECT last_chat_id, last_topic_id, last_sender_id FROM drop_counts "
@@ -410,6 +423,7 @@ def test_status_of_empty_store(store: Store) -> None:
         "channels": {},
         "pending_inbound": 0,
         "drops": {},
+        "last_drops": {},
         "outbound_problems": {},
     }
 

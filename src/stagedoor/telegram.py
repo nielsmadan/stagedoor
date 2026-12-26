@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -12,11 +12,24 @@ from stagedoor.timing import iso
 
 API_BASE = "https://api.telegram.org"
 MESSAGE_LIMIT = 4096
+TOPIC_NAME_MAX = 128
+CONTROL_TOPIC_ID = 2_147_483_647
+PROBE_FROM_CHAT_ID = 0
+PROBE_MESSAGE_IDS: tuple[int, ...] = (1,)
 CONNECT_TIMEOUT = 10.0
 SEND_READ_TIMEOUT = 30.0
 POLL_MARGIN = 15.0
 CLIENT_ERROR = 400
 SERVER_ERROR = 500
+
+TopicProbeState = Literal["present", "lost", "unknown"]
+
+
+@dataclass(frozen=True)
+class TopicProbe:
+    state: TopicProbeState
+    detail: str | None = None
+
 
 CONTENT_KINDS: tuple[str, ...] = (
     "photo",
@@ -328,8 +341,45 @@ class TelegramClient:
     async def get_me(self) -> dict[str, Any]:
         return await self._simple("getMe", {})
 
+    async def get_chat(self, chat_id: int) -> dict[str, Any]:
+        return await self._simple("getChat", {"chat_id": chat_id})
+
     async def get_chat_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
         return await self._simple("getChatMember", {"chat_id": chat_id, "user_id": user_id})
 
     async def get_webhook_info(self) -> dict[str, Any]:
         return await self._simple("getWebhookInfo", {})
+
+    async def create_forum_topic(self, chat_id: int, name: str) -> dict[str, Any]:
+        timeout = httpx.Timeout(SEND_READ_TIMEOUT, connect=CONNECT_TIMEOUT)
+        result = await self._call("createForumTopic", {"chat_id": chat_id, "name": name}, timeout)
+        if not isinstance(result, dict) or not is_int(result.get("message_thread_id")):
+            raise TelegramError(
+                "telegram createForumTopic result has no message_thread_id", sent=None
+            )
+        return result
+
+    async def probe_forum_topic(self, chat_id: int, topic_id: int) -> TopicProbe:
+        # Undocumented Bot API check order: copyMessages validates message_thread_id before from_chat_id=0.
+        payload = {
+            "chat_id": chat_id,
+            "message_thread_id": topic_id,
+            "from_chat_id": PROBE_FROM_CHAT_ID,
+            "message_ids": list(PROBE_MESSAGE_IDS),
+        }
+        timeout = httpx.Timeout(SEND_READ_TIMEOUT, connect=CONNECT_TIMEOUT)
+        try:
+            await self._call("copyMessages", payload, timeout)
+        except TelegramError as exc:
+            return classify_topic_probe_error(exc)
+        return TopicProbe("unknown", "unexpected ok response from copyMessages probe")
+
+
+def classify_topic_probe_error(error: TelegramError) -> TopicProbe:
+    detail = str(error)
+    lower = detail.lower()
+    if error.status == CLIENT_ERROR and "message thread not found" in lower:
+        return TopicProbe("lost", detail)
+    if error.status == CLIENT_ERROR and "chat not found" in lower:
+        return TopicProbe("present", detail)
+    return TopicProbe("unknown", detail)

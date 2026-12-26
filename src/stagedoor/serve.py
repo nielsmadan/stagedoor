@@ -234,8 +234,40 @@ def parse_ack(fields: Mapping[str, Any]) -> list[int]:
     return ids
 
 
-def status_response(stored: Mapping[str, Any], config: Config, today: str) -> dict[str, Any]:
+def parse_status(fields: Mapping[str, Any]) -> bool:
+    _reject_unknown(fields, frozenset({"include_ids"}))
+    include_ids = False if fields.get("include_ids") is None else fields["include_ids"]
+    if not isinstance(include_ids, bool):
+        raise bad_request("include_ids must be a boolean")
+    return include_ids
+
+
+def _format_last_drops(
+    raw: Mapping[str, Mapping[str, Mapping[str, int | None]]], *, include_ids: bool
+) -> dict[str, dict[str, dict[str, int | None]]]:
+    if include_ids:
+        return {
+            channel: {
+                reason: {
+                    "topic_id": info.get("topic_id"),
+                    "chat_id": info.get("chat_id"),
+                    "sender_id": info.get("sender_id"),
+                }
+                for reason, info in reasons.items()
+            }
+            for channel, reasons in raw.items()
+        }
+    return {
+        channel: {reason: {"topic_id": info.get("topic_id")} for reason, info in reasons.items()}
+        for channel, reasons in raw.items()
+    }
+
+
+def status_response(
+    stored: Mapping[str, Any], config: Config, today: str, *, include_ids: bool = False
+) -> dict[str, Any]:
     empty = {"update_offset": 0, "last_poll_at": None, "last_error": None, "last_error_at": None}
+    last_drops = stored.get("last_drops", {}).get(today, {})
     return {
         "version": __version__,
         "channels": {
@@ -243,6 +275,7 @@ def status_response(stored: Mapping[str, Any], config: Config, today: str) -> di
         },
         "pending_inbound": stored["pending_inbound"],
         "drops_today": stored["drops"].get(today, {}),
+        "last_drops_today": _format_last_drops(last_drops, include_ids=include_ids),
         "outbound_problems": stored["outbound_problems"],
     }
 
@@ -478,8 +511,10 @@ class Server:
             return error_response(ProtocolError(INTERNAL, "internal error", permanent=False))
 
     async def _op_status(self, fields: Mapping[str, Any]) -> dict[str, Any]:
-        _reject_unknown(fields, frozenset())
-        return status_response(self._store.status(), self._config, self._today())
+        include_ids = parse_status(fields)
+        return status_response(
+            self._store.status(), self._config, self._today(), include_ids=include_ids
+        )
 
     async def _op_ack(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         ids = parse_ack(fields)

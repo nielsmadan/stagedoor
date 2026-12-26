@@ -29,7 +29,13 @@ from stagedoor.process import (
     say,
 )
 from stagedoor.protocol import BAD_REQUEST, UNKNOWN_ROOM, Client, ProtocolError, error_response
-from stagedoor.telegram import TelegramClient, TelegramError
+from stagedoor.telegram import (
+    CONTROL_TOPIC_ID,
+    TOPIC_NAME_MAX,
+    TelegramClient,
+    TelegramError,
+    TopicProbeState,
+)
 from stagedoor.timing import utc_now
 
 COMMANDS = {
@@ -38,6 +44,7 @@ COMMANDS = {
     "send": "send a message to a room",
     "status": "show the state of serve",
     "rooms": "list the configured rooms",
+    "create-topic": "create a Telegram forum topic for a room",
     "doctor": "check the configuration and connectivity",
 }
 
@@ -86,8 +93,28 @@ def build_parser() -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=summary, description=summary)
         if name in {"serve", "relay", "doctor"}:
             add_common(sub, json_flag=False)
-        elif name in {"status", "rooms"}:
+        elif name == "rooms":
             add_common(sub, json_flag=True)
+        elif name == "status":
+            add_common(sub, json_flag=True)
+            sub.add_argument(
+                "--ids",
+                action="store_true",
+                help="include chat and sender IDs for the last dropped message",
+            )
+        elif name == "create-topic":
+            add_common(sub, json_flag=True)
+            sub.add_argument("room", help="room name (configured, or new with --channel)")
+            sub.add_argument(
+                "--title",
+                metavar="TITLE",
+                help="topic title in Telegram (defaults to the room name)",
+            )
+            sub.add_argument(
+                "--channel",
+                metavar="CHANNEL",
+                help="channel name (required when the room is not configured)",
+            )
         elif name == "send":
             add_common(sub, json_flag=True)
             sub.add_argument("room", help="room name from the config")
@@ -176,6 +203,18 @@ def age(stamp: str | None, now: datetime) -> str:
     return f"{seconds}s ago"
 
 
+def _format_drop(channel: str, reason: str, count: int, info: Any) -> str:
+    base = f"{channel}/{reason}={count}"
+    if not isinstance(info, Mapping):
+        return base
+    parts = [
+        f"{label} {info[key]}"
+        for key, label in (("chat_id", "chat"), ("topic_id", "topic"), ("sender_id", "sender"))
+        if info.get(key) is not None
+    ]
+    return f"{base} (last {', '.join(parts)})" if parts else base
+
+
 def format_status(status: Mapping[str, Any], now: datetime) -> str:
     lines = [f"serve {status['version']}"]
     for name, state in status["channels"].items():
@@ -184,8 +223,17 @@ def format_status(status: Mapping[str, Any], now: datetime) -> str:
             line += f"; last error {age(state['last_error_at'], now)}: {state['last_error']}"
         lines.append(line)
     lines.append(f"pending inbound: {status['pending_inbound']}")
+    last_drops = status.get("last_drops_today")
+    last_by_channel = last_drops if isinstance(last_drops, Mapping) else {}
     drops = [
-        f"{channel}/{reason}={count}"
+        _format_drop(
+            channel,
+            reason,
+            count,
+            last_by_channel.get(channel, {}).get(reason)
+            if isinstance(last_by_channel.get(channel), Mapping)
+            else None,
+        )
         for channel, reasons in status["drops_today"].items()
         for reason, count in sorted(reasons.items())
     ]
@@ -199,7 +247,8 @@ def run_status(args: argparse.Namespace, deps: Deps) -> int:
     config = load(args, deps)
     if config is None:
         return EXIT_USAGE
-    result = call_serve(config, deps, "status", {})
+    fields: dict[str, Any] = {"include_ids": True} if args.ids else {}
+    result = call_serve(config, deps, "status", fields)
     if isinstance(result, ConnectionError | ProtocolError):
         say(str(result))
         return EXIT_FAILED
@@ -240,9 +289,171 @@ class Report:
     def ok(self, what: str) -> None:
         print(f"ok    {what}")
 
+    def warn(self, what: str, why: str) -> None:
+        print(f"WARN  {what}: {why}")
+
     def fail(self, what: str, why: str) -> None:
         self.failed = True
         print(f"FAIL  {what}: {why}")
+
+
+async def _probe_existing_topic(
+    client: Any, chat_id: int, topic_id: int
+) -> tuple[TopicProbeState, str | None]:
+    try:
+        chat = await client.get_chat(chat_id)
+    except TelegramError as exc:
+        return "unknown", str(exc)
+    if chat.get("is_forum") is not True:
+        return "unknown", "chat does not have topics enabled"
+    control = await client.probe_forum_topic(chat_id, CONTROL_TOPIC_ID)
+    if control.state != "lost":
+        return "unknown", f"control probe inconclusive: {control.detail or control.state}"
+    probe = await client.probe_forum_topic(chat_id, topic_id)
+    return probe.state, probe.detail
+
+
+def _resolve_topic_target(
+    config: Config, room_name: str, channel_arg: str | None
+) -> tuple[Room | None, str] | None:
+    if not room_name.strip():
+        say("room name must not be empty")
+        return None
+    room = config.rooms.get(room_name)
+    if room is not None:
+        if channel_arg is not None and channel_arg != room.channel:
+            say(f"room {room.name!r} uses channel {room.channel!r}, not {channel_arg!r}")
+            return None
+        return room, room.channel
+    if channel_arg is None:
+        say(
+            f"unknown room {room_name!r}; pass --channel to create a topic for an unconfigured room"
+        )
+        return None
+    if channel_arg not in config.channels:
+        say(f"unknown channel {channel_arg!r}")
+        return None
+    return None, channel_arg
+
+
+@dataclass(frozen=True)
+class _TopicInput:
+    room: Room | None
+    room_name: str
+    channel_name: str
+    chat_id: int
+    token: str
+    title: str
+
+
+def _prepare_topic_input(args: argparse.Namespace, deps: Deps) -> _TopicInput | None:
+    config = load(args, deps)
+    if config is None:
+        return None
+    target = _resolve_topic_target(config, args.room, args.channel)
+    if target is None:
+        return None
+    room, channel_name = target
+    title = args.title if args.title is not None else args.room
+    if not title.strip() or len(title) > TOPIC_NAME_MAX:
+        say(f"topic title must be 1 to {TOPIC_NAME_MAX} characters")
+        return None
+    try:
+        env = merged_env(config, deps.env, deps.read_text)
+    except ConfigError as exc:
+        say(str(exc))
+        return None
+    channel = config.channels[channel_name]
+    token = env.get(channel.token_env)
+    if not token:
+        say(
+            f"environment variable {channel.token_env} "
+            f"(channels.{channel_name}.token_env) is not set"
+        )
+        return None
+    return _TopicInput(
+        room=room,
+        room_name=args.room,
+        channel_name=channel_name,
+        chat_id=channel.chat_id,
+        token=token,
+        title=title,
+    )
+
+
+def _report_topic_error(message: str, *, uncertain: bool, as_json: bool) -> int:
+    say(message)
+    if as_json:
+        emit({"ok": False, "error": {"message": message, "uncertain": uncertain}})
+    return EXIT_FAILED
+
+
+async def _execute_create_topic(
+    target: _TopicInput, deps: Deps
+) -> tuple[dict[str, Any] | None, list[str], tuple[str, bool] | None]:
+    warnings: list[str] = []
+    async with httpx.AsyncClient() as http:
+        client = deps.make_client(target.token, http)
+        if target.room is not None and target.room.topic_id is not None:
+            state, detail = await _probe_existing_topic(
+                client, target.chat_id, target.room.topic_id
+            )
+            if state == "present":
+                message = (
+                    f"room {target.room.name!r} already has an existing topic "
+                    f"({target.room.topic_id}); refusing to create another"
+                )
+                return None, warnings, (message, False)
+            if state != "lost":
+                warnings.append(
+                    f"could not determine whether existing topic {target.room.topic_id} "
+                    f"still exists ({detail}); proceeding"
+                )
+        try:
+            created = await client.create_forum_topic(target.chat_id, target.title)
+        except TelegramError as exc:
+            if exc.sent is None:
+                message = (
+                    f"{exc}; the topic may have been created — check the chat before trying again"
+                )
+                return None, warnings, (message, True)
+            return None, warnings, (str(exc), False)
+    return created, warnings, None
+
+
+def run_create_topic(args: argparse.Namespace, deps: Deps) -> int:
+    configure_logging()
+    target = _prepare_topic_input(args, deps)
+    if target is None:
+        return EXIT_USAGE
+    created, warnings, error = asyncio.run(_execute_create_topic(target, deps))
+    for warning in warnings:
+        say(f"warning: {warning}")
+    if error is not None:
+        message, uncertain = error
+        return _report_topic_error(message, uncertain=uncertain, as_json=args.json)
+    assert created is not None  # noqa: S101 - set when error is None
+    topic_id = created["message_thread_id"]
+    config_line = f"topic_id = {topic_id}"
+    if args.json:
+        emit(
+            {
+                "ok": True,
+                "room": target.room_name,
+                "channel": target.channel_name,
+                "title": target.title,
+                "topic_id": topic_id,
+                "config_line": config_line,
+                "warnings": warnings,
+            }
+        )
+    else:
+        print(
+            f"created topic {topic_id} for room {target.room_name} on channel {target.channel_name}"
+        )
+        print(f"add to [rooms.{target.room_name}]:")
+        print(config_line)
+    return 0
 
 
 async def check_channel(report: Report, config: Config, name: str, token: str, deps: Deps) -> None:
@@ -257,6 +468,7 @@ async def check_channel(report: Report, config: Config, name: str, token: str, d
             return
         await check_webhook(report, client, name)
         await check_admin(report, client, name, channel.chat_id, me.get("id"))
+        await check_topics(report, client, config, name, channel.chat_id)
 
 
 async def check_webhook(report: Report, client: Any, name: str) -> None:
@@ -283,11 +495,56 @@ async def check_admin(report: Report, client: Any, name: str, chat_id: int, bot_
     status = member.get("status")
     if status == "administrator":
         report.ok(f"channels.{name}: bot is an administrator of the chat")
+        if member.get("can_manage_topics") is True:
+            report.ok(f"channels.{name}: bot can manage topics")
+        else:
+            report.warn(
+                f"channels.{name}: manage topics",
+                "bot lacks can_manage_topics right; create-topic will fail",
+            )
     else:
         report.fail(
             f"channels.{name}: administrator",
             f"bot is {status!r}, not administrator; privacy mode hides topic messages",
         )
+
+
+async def check_topics(
+    report: Report, client: Any, config: Config, name: str, chat_id: int
+) -> None:
+    rooms = [
+        (room.name, room.topic_id)
+        for room in config.rooms.values()
+        if room.channel == name and room.topic_id is not None
+    ]
+    if not rooms:
+        return
+    try:
+        chat = await client.get_chat(chat_id)
+    except TelegramError as exc:
+        report.fail(f"channels.{name}: getChat", str(exc))
+        return
+    if chat.get("is_forum") is not True:
+        report.fail(f"channels.{name}: forum", "chat does not have topics enabled")
+        return
+    report.ok(f"channels.{name}: chat is a forum")
+    control = await client.probe_forum_topic(chat_id, CONTROL_TOPIC_ID)
+    if control.state != "lost":
+        detail = control.detail or control.state
+        report.warn(
+            f"channels.{name}: topics",
+            f"cannot check topics (control probe did not report missing topic: {detail})",
+        )
+        return
+    for room_name, topic_id in rooms:
+        probe = await client.probe_forum_topic(chat_id, topic_id)
+        label = f"rooms.{room_name}: topic {topic_id}"
+        if probe.state == "present":
+            report.ok(f"{label} exists")
+        elif probe.state == "lost":
+            report.fail(label, "topic no longer exists (message thread not found)")
+        else:
+            report.warn(label, f"cannot tell whether topic exists ({probe.detail or probe.state})")
 
 
 def check_binaries(report: Report, config: Config, deps: Deps) -> None:
@@ -341,6 +598,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Deps], int]] = {
     "send": run_send,
     "status": run_status,
     "rooms": run_rooms,
+    "create-topic": run_create_topic,
     "doctor": run_doctor,
 }
 

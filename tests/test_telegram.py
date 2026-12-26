@@ -12,10 +12,12 @@ from stagedoor.config import Config, TelegramChannel
 from stagedoor.model import OutboundRequest
 from stagedoor.telegram import (
     CONTENT_KINDS,
+    CONTROL_TOPIC_ID,
     Accepted,
     Dropped,
     TelegramClient,
     TelegramError,
+    TopicProbe,
     Unsupported,
     classify_update,
     send_message_payloads,
@@ -326,9 +328,128 @@ async def test_simple_methods() -> None:
     client, http = client_for(handler)
     async with http:
         assert await client.get_me() == {"id": 1}
+        assert await client.get_chat(-100) == {"id": 1}
         assert await client.get_chat_member(-100, 5) == {"id": 1}
         assert await client.get_webhook_info() == {"id": 1}
-    assert methods == ["getMe", "getChatMember", "getWebhookInfo"]
+    assert methods == ["getMe", "getChat", "getChatMember", "getWebhookInfo"]
+
+
+@sync
+async def test_create_forum_topic_success() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return ok({"message_thread_id": 42, "name": "alerts", "icon_color": 7322096})
+
+    client, http = client_for(handler)
+    async with http:
+        result = await client.create_forum_topic(-100123, "alerts")
+    assert result["message_thread_id"] == 42
+    assert str(seen[0].url) == f"https://api.telegram.org/bot{TOKEN}/createForumTopic"
+    assert json.loads(seen[0].content) == {"chat_id": -100123, "name": "alerts"}
+
+
+@sync
+async def test_create_forum_topic_missing_right_and_bad_result() -> None:
+    body = {
+        "ok": False,
+        "error_code": 400,
+        "description": "Bad Request: not enough rights to manage topics",
+    }
+    client, http = client_for(lambda _r: httpx.Response(400, json=body))
+    async with http:
+        with pytest.raises(TelegramError) as missing:
+            await client.create_forum_topic(-100123, "alerts")
+    assert (missing.value.status, missing.value.sent) == (400, False)
+    assert "not enough rights" in str(missing.value)
+    assert_token_absent(missing.value)
+
+    bad_client, bad_http = client_for(lambda _r: ok({"name": "alerts"}))
+    async with bad_http:
+        with pytest.raises(TelegramError) as malformed:
+            await bad_client.create_forum_topic(-100123, "alerts")
+    assert malformed.value.sent is None
+    assert_token_absent(malformed.value)
+
+
+@sync
+async def test_create_forum_topic_transport_error_hides_token() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timeout on {request.url}")
+
+    client, http = client_for(handler)
+    async with http:
+        with pytest.raises(TelegramError) as info:
+            await client.create_forum_topic(-100123, "alerts")
+    assert (info.value.status, info.value.sent) == (None, None)
+    assert_token_absent(info.value)
+
+
+@sync
+async def test_probe_forum_topic_pins_exact_payload_and_classifies_responses() -> None:
+    seen: list[httpx.Request] = []
+    responses = [
+        httpx.Response(
+            400,
+            json={
+                "ok": False,
+                "error_code": 400,
+                "description": "Bad Request: message thread not found",
+            },
+        ),
+        httpx.Response(
+            400,
+            json={"ok": False, "error_code": 400, "description": "Bad Request: chat not found"},
+        ),
+        httpx.Response(
+            429,
+            json={
+                "ok": False,
+                "error_code": 429,
+                "description": "Too Many Requests",
+                "parameters": {"retry_after": 5},
+            },
+        ),
+        ok([{"message_id": 99}]),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return responses.pop(0)
+
+    client, http = client_for(handler)
+    async with http:
+        lost = await client.probe_forum_topic(-100123, CONTROL_TOPIC_ID)
+        present = await client.probe_forum_topic(-100123, 7)
+        limited = await client.probe_forum_topic(-100123, 8)
+        unexpected_ok = await client.probe_forum_topic(-100123, 9)
+
+    assert lost.state == "lost"
+    assert present.state == "present"
+    assert limited.state == "unknown"
+    assert unexpected_ok == TopicProbe("unknown", "unexpected ok response from copyMessages probe")
+    assert str(seen[1].url) == f"https://api.telegram.org/bot{TOKEN}/copyMessages"
+    assert json.loads(seen[1].content) == {
+        "chat_id": -100123,
+        "message_thread_id": 7,
+        "from_chat_id": 0,
+        "message_ids": [1],
+    }
+
+
+@sync
+async def test_probe_forum_topic_network_error_is_unknown_without_token() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"failed {request.url}")
+
+    client, http = client_for(handler)
+    async with http:
+        probe = await client.probe_forum_topic(-100123, 7)
+    assert probe.state == "unknown"
+    assert probe.detail is not None
+    assert "ConnectError" in probe.detail
+    assert TOKEN not in probe.detail
 
 
 def failing(response: httpx.Response) -> TelegramClient:

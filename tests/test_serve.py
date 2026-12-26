@@ -468,8 +468,59 @@ async def test_status_reports_version_and_channels(short_dir: Path) -> None:
         },
         "pending_inbound": 1,
         "drops_today": {},
+        "last_drops_today": {},
         "outbound_problems": {},
     }
+
+
+@sync
+async def test_status_last_drops_hides_ids_unless_requested(short_dir: Path) -> None:
+    async with running(serve_config(short_dir)) as h:
+        await h.feed([fixture("unknown_topic"), fixture("foreign_chat")])
+        default = await h.call("status")
+        assert default["drops_today"] == {"home": {"unknown_room": 1, "unknown_chat": 1}}
+        assert default["last_drops_today"] == {
+            "home": {
+                "unknown_room": {"topic_id": 42},
+                "unknown_chat": {"topic_id": None},
+            }
+        }
+        with_ids = await h.call("status", include_ids=True)
+        assert with_ids["last_drops_today"] == {
+            "home": {
+                "unknown_room": {"topic_id": 42, "chat_id": CHAT, "sender_id": 111111111},
+                "unknown_chat": {
+                    "topic_id": None,
+                    "chat_id": -1009999999999,
+                    "sender_id": 111111111,
+                },
+            }
+        }
+
+
+@sync
+async def test_status_rejects_non_bool_include_ids(short_dir: Path) -> None:
+    async with running(serve_config(short_dir)) as h:
+        error = await h.error("status", include_ids="yes")
+        assert (error.code, error.message) == ("bad_request", "include_ids must be a boolean")
+
+
+@sync
+async def test_empty_setup_serve_records_chat_and_sender_ids_on_drop(short_dir: Path) -> None:
+    config = serve_config(
+        short_dir,
+        channels={"home": {**home_channel(), "chat_id": 0, "allowed_user_ids": []}},
+        rooms={},
+    )
+    async with running(config) as h:
+        await h.feed([fixture("unknown_topic")])
+        default = await h.call("status")
+        assert default["drops_today"] == {"home": {"unknown_chat": 1}}
+        assert default["last_drops_today"] == {"home": {"unknown_chat": {"topic_id": 42}}}
+        with_ids = await h.call("status", include_ids=True)
+        assert with_ids["last_drops_today"] == {
+            "home": {"unknown_chat": {"topic_id": 42, "chat_id": CHAT, "sender_id": 111111111}}
+        }
 
 
 @sync

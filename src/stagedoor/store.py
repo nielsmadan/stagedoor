@@ -323,10 +323,19 @@ class Store(Database):
             for row in conn.execute("SELECT * FROM channel_state ORDER BY channel")
         }
         drops: dict[str, dict[str, dict[str, int]]] = {}
-        for row in conn.execute("SELECT channel, reason, day, count FROM drop_counts"):
+        last_drops: dict[str, dict[str, dict[str, dict[str, int | None]]]] = {}
+        for row in conn.execute(
+            "SELECT channel, reason, day, count, last_chat_id, last_topic_id, last_sender_id "
+            "FROM drop_counts"
+        ):
             drops.setdefault(row["day"], {}).setdefault(row["channel"], {})[row["reason"]] = row[
                 "count"
             ]
+            last_drops.setdefault(row["day"], {}).setdefault(row["channel"], {})[row["reason"]] = {
+                "chat_id": row["last_chat_id"],
+                "topic_id": row["last_topic_id"],
+                "sender_id": row["last_sender_id"],
+            }
         problems = {
             row["state"]: row["n"]
             for row in conn.execute(
@@ -342,5 +351,6 @@ class Store(Database):
             "channels": channels,
             "pending_inbound": pending,
             "drops": drops,
+            "last_drops": last_drops,
             "outbound_problems": problems,
         }
