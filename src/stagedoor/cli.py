@@ -12,7 +12,8 @@ from typing import Any
 
 import httpx
 
-from stagedoor import __version__, relay, serve
+from stagedoor import relay, serve
+from stagedoor.build_version import cli_version
 from stagedoor.config import (
     CallboardBridge,
     Config,
@@ -87,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stagedoor", description="Channel gateway for an agent fleet."
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {cli_version()}")
     commands = parser.add_subparsers(dest="command")
     for name, summary in COMMANDS.items():
         sub = commands.add_parser(name, help=summary, description=summary)
