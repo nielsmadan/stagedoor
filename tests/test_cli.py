@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
-from stagedoor import __version__
+from stagedoor import __version__, build_version
 from stagedoor.cli import Deps, format_status, main, read_stdin
 from stagedoor.config import load_config
 from stagedoor.protocol import ProtocolError
@@ -26,7 +26,34 @@ def test_version_output(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["--version"])
     assert raised.value.code == 0
-    assert capsys.readouterr().out == f"stagedoor {__version__}\n"
+    assert capsys.readouterr().out == f"stagedoor {build_version.cli_version()}\n"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ("commit=$Format:%H$\nrefs=$Format:%D$\n", __version__),
+        (
+            f"commit=3fbc43d59d061234567890abcdef1234567890ab\nrefs=tag: v{__version__}\n",
+            __version__,
+        ),
+        (
+            "commit=3fbc43d59d061234567890abcdef1234567890ab\nrefs=HEAD -> main\n",
+            f"{__version__}+3fbc43d59d06",
+        ),
+    ],
+)
+def test_version_output_from_archive_metadata(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: str,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(build_version, "_read_archive_metadata", lambda: metadata)
+    with pytest.raises(SystemExit) as raised:
+        main(["--version"])
+    assert raised.value.code == 0
+    assert capsys.readouterr().out == f"stagedoor {expected}\n"
 
 
 def test_no_command_prints_help_and_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
