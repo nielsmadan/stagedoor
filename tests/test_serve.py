@@ -253,8 +253,298 @@ async def test_send_loud_and_silent(short_dir: Path) -> None:
         assert silent["platform_message_ids"] == [9002]
         assert h.fake.sent == [
             {"chat_id": CHAT, "message_thread_id": 3, "text": "deploy done"},
-            {"chat_id": CHAT, "disable_notification": True, "text": "bot: fyi"},
+            {
+                "chat_id": CHAT,
+                "disable_notification": True,
+                "text": "bot: fyi",
+                "entities": [{"type": "bold", "offset": 0, "length": 4}],
+            },
         ]
+        assert h.fake.methods == ["sendMessage", "sendMessage"]
+
+
+@sync
+async def test_send_markdown_uses_send_rich_message_with_escaped_sender(short_dir: Path) -> None:
+    async with running(serve_config(short_dir)) as h:
+        await h.feed([topic_text(41, message_id=777)])
+        result = await h.call(
+            "send",
+            room="ops",
+            text="# Digest\n\n- **ok**",
+            sender="agent_1 <bot>",
+            silent=True,
+            reply_to=1,
+            markdown=True,
+        )
+        assert result["warnings"] == []
+        assert result["platform_message_ids"] == [9001]
+        assert h.fake.methods == ["sendRichMessage"]
+        assert h.fake.sent == [
+            {
+                "chat_id": CHAT,
+                "message_thread_id": 3,
+                "disable_notification": True,
+                "rich_message": {"markdown": "**agent\\_1 \\<bot\\>:**\n\n# Digest\n\n- **ok**"},
+                "reply_parameters": {"message_id": 777, "allow_sending_without_reply": True},
+            }
+        ]
+
+
+@sync
+async def test_send_markdown_formatting_rejection_falls_back_once_to_plain_chunks(
+    short_dir: Path,
+) -> None:
+    reject = TelegramError(
+        "telegram error 400: Bad Request: can't parse rich message markdown",
+        status=400,
+        sent=False,
+    )
+    fake = FakeTelegram(script=[reject, 21, 22])
+    text = "# Heading\n" + ("a" * 3900) + "\n" + ("b" * 1000)
+    async with running(serve_config(short_dir), fake) as h:
+        await h.feed([topic_text(41, message_id=777)])
+        result = await h.call(
+            "send",
+            room="ops",
+            text=text,
+            sender="bot",
+            silent=True,
+            reply_to=1,
+            client_key="md-fallback",
+            markdown=True,
+        )
+        assert result["platform_message_ids"] == [21, 22]
+        assert len(result["warnings"]) == 1
+        assert "plain text" in result["warnings"][0]
+        assert fake.methods == ["sendRichMessage", "sendMessage", "sendMessage"]
+        assert all("rich_message" not in p and "entities" not in p for p in fake.sent[1:])
+        assert fake.sent[1]["disable_notification"] is True
+        assert fake.sent[1]["message_thread_id"] == 3
+        assert fake.sent[1]["reply_parameters"]["message_id"] == 777
+        assert "reply_parameters" not in fake.sent[2]
+        assert "\n".join(p["text"] for p in fake.sent[1:]) == f"bot: {text}"
+        again = await h.call("send", room="ops", text=text, client_key="md-fallback", markdown=True)
+        assert again == {**result, "warnings": [], "repeated": True}
+        assert len(fake.sent) == 3
+
+
+@sync
+async def test_send_plain_sender_does_not_fallback_on_message_too_long(short_dir: Path) -> None:
+    too_long = TelegramError(
+        "telegram error 400: Bad Request: message is too long", status=400, sent=False
+    )
+    fake = FakeTelegram(script=[too_long])
+    async with running(serve_config(short_dir), fake) as h:
+        error = await h.error("send", room="ops", text="🚀" * 2500, sender="alice")
+        assert (error.code, error.permanent) == ("send_failed", True)
+        assert fake.methods == ["sendMessage"]
+
+
+@sync
+async def test_send_markdown_fallback_does_not_fallback_twice(short_dir: Path) -> None:
+    reject = TelegramError(
+        "telegram error 400: Bad Request: invalid markdown", status=400, sent=False
+    )
+    reject_plain = TelegramError(
+        "telegram error 400: Bad Request: message is too long", status=400, sent=False
+    )
+    fake = FakeTelegram(script=[reject, reject_plain])
+    async with running(serve_config(short_dir), fake) as h:
+        error = await h.error("send", room="ops", text="# hi", client_key="md-2x", markdown=True)
+        assert (error.code, error.permanent) == ("send_failed", True)
+        assert fake.methods == ["sendRichMessage", "sendMessage"]
+
+
+@sync
+async def test_send_plain_sender_entity_rejection_falls_back_without_entities(
+    short_dir: Path,
+) -> None:
+    reject = TelegramError(
+        "telegram error 400: Bad Request: can't parse entities: wrong entity",
+        status=400,
+        sent=False,
+    )
+    fake = FakeTelegram(script=[reject, 31])
+    async with running(serve_config(short_dir), fake) as h:
+        result = await h.call("send", room="ops", text="literal *text*", sender="alice")
+        assert result["platform_message_ids"] == [31]
+        assert len(result["warnings"]) == 1
+        assert fake.methods == ["sendMessage", "sendMessage"]
+        assert "entities" in fake.sent[0]
+        assert "entities" not in fake.sent[1]
+        assert fake.sent[1]["text"] == "alice: literal *text*"
+
+
+@sync
+async def test_send_markdown_fallback_partial_delivery_resumes_after_restart(
+    short_dir: Path,
+) -> None:
+    reject = TelegramError(
+        "telegram error 400: Bad Request: can't parse rich message", status=400, sent=False
+    )
+    limited = TelegramError("telegram error 429", status=429, retry_after=20, sent=False)
+    config = serve_config(short_dir)
+    first = FakeTelegram(script=[reject, 11, limited, limited])
+    text = "a" * 4000 + "\n" + "b" * 1000
+    async with running(config, first) as h:
+        error = await h.error("send", room="ops", text=text, client_key="md-part", markdown=True)
+        assert (error.code, error.permanent, error.retry_after) == ("send_failed", False, 20.0)
+        assert first.methods == ["sendRichMessage", "sendMessage", "sendMessage", "sendMessage"]
+        assert h.sleeper.retries == [20.0]
+    second = FakeTelegram(script=[12])
+    async with running(config, second) as h:
+        result = await h.call("send", room="ops", text=text, client_key="md-part", markdown=True)
+        assert result["platform_message_ids"] == [11, 12]
+        assert result["repeated"] is False
+        assert len(result["warnings"]) == 1
+        assert second.methods == ["sendMessage"]
+        assert second.sent[0]["text"][0] == "b"
+        assert "entities" not in second.sent[0]
+
+
+@sync
+async def test_send_markdown_fallback_preserves_retry_budget(short_dir: Path) -> None:
+    limited_rich = TelegramError("telegram error 429", status=429, retry_after=20, sent=False)
+    reject = TelegramError(
+        "telegram error 400: Bad Request: invalid markdown", status=400, sent=False
+    )
+    limited_plain = TelegramError("telegram error 429", status=429, retry_after=15, sent=False)
+    fake = FakeTelegram(script=[limited_rich, reject, limited_plain])
+    async with running(serve_config(short_dir), fake) as h:
+        error = await h.error(
+            "send", room="ops", text="# hi", client_key="md-budget", markdown=True
+        )
+        assert (error.code, error.permanent, error.retry_after) == ("send_failed", False, 15.0)
+        assert fake.methods == ["sendRichMessage", "sendRichMessage", "sendMessage"]
+        assert h.sleeper.retries == [20.0]
+    store = Store(serve_config(short_dir).state_dir / "stagedoor.sqlite")
+    record = store.outbound_by_key("md-budget")
+    store.close()
+    assert record is not None
+    assert (record.state, record.fallback_plain, record.chunks_total) == ("retryable", True, 1)
+
+
+@sync
+async def test_send_markdown_fallback_chunk0_retryable_resumes_plain_directly(
+    short_dir: Path,
+) -> None:
+    reject = TelegramError(
+        "telegram error 400: Bad Request: can't parse rich message", status=400, sent=False
+    )
+    limited = TelegramError("telegram error 429", status=429, retry_after=40, sent=False)
+    config = serve_config(short_dir)
+    first = FakeTelegram(script=[reject, limited])
+    text = "# Heading\n" + ("a" * 3900) + "\n" + ("b" * 1000)
+    async with running(config, first) as h:
+        error = await h.error("send", room="ops", text=text, client_key="md-c0", markdown=True)
+        assert (error.code, error.permanent, error.retry_after) == ("send_failed", False, 40.0)
+        assert first.methods == ["sendRichMessage", "sendMessage"]
+    second = FakeTelegram(script=[41, 42])
+    async with running(config, second) as h:
+        result = await h.call("send", room="ops", text=text, client_key="md-c0", markdown=True)
+        assert result["platform_message_ids"] == [41, 42]
+        assert second.methods == ["sendMessage", "sendMessage"]
+        assert all("rich_message" not in p and "entities" not in p for p in second.sent)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_code"),
+    [
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: chat not found", status=400, sent=False
+            ),
+            "send_failed",
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: message thread not found", status=400, sent=False
+            ),
+            "send_failed",
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse reply parameters",
+                status=400,
+                sent=False,
+            ),
+            "send_failed",
+        ),
+        (TelegramError("telegram error 401: Unauthorized", status=401, sent=False), "send_failed"),
+        (TelegramError("telegram error 403: Forbidden", status=403, sent=False), "send_failed"),
+        (TelegramError("telegram error 404: Not Found", status=404, sent=False), "send_failed"),
+        (
+            TelegramError(
+                "telegram error 429: Too Many Requests", status=429, retry_after=40, sent=False
+            ),
+            "send_failed",
+        ),
+        (
+            TelegramError("telegram error 500: Internal Server Error", status=500, sent=None),
+            "send_uncertain",
+        ),
+        (
+            TelegramError("telegram request failed: ReadTimeout", status=None, sent=None),
+            "send_uncertain",
+        ),
+        (
+            TelegramError(
+                "telegram sendRichMessage result has no message_id", status=None, sent=None
+            ),
+            "send_uncertain",
+        ),
+    ],
+)
+@sync
+async def test_send_markdown_does_not_fallback_on_non_formatting_errors(
+    short_dir: Path, exc: TelegramError, expected_code: str
+) -> None:
+    fake = FakeTelegram(script=[exc])
+    async with running(serve_config(short_dir), fake) as h:
+        error = await h.error("send", room="ops", text="# hi", client_key="md-nofb", markdown=True)
+        assert error.code == expected_code
+        assert fake.methods == ["sendRichMessage"]
+
+
+@sync
+async def test_send_markdown_sender_overflow_warns_and_sends_plain_chunks(short_dir: Path) -> None:
+    text = "a" * 32768
+    async with running(serve_config(short_dir)) as h:
+        result = await h.call("send", room="ops", text=text, sender="bot", markdown=True)
+        assert len(result["platform_message_ids"]) == 9
+        assert len(result["warnings"]) == 1
+        assert "32768" in result["warnings"][0]
+        assert all(method == "sendMessage" for method in h.fake.methods)
+        assert "".join(p["text"] for p in h.fake.sent) == f"bot: {text}"
+        assert h.fake.sent[0]["entities"] == [{"type": "bold", "offset": 0, "length": 4}]
+
+
+@sync
+async def test_legacy_v1_retryable_outbound_resumes_at_unsent_chunk(short_dir: Path) -> None:
+    config = serve_config(short_dir)
+    config.state_dir.mkdir(parents=True)
+    store = Store(config.state_dir / "stagedoor.sqlite")
+    text = "a" * 4000 + "\n" + "b" * 1000
+    out_id = store.start_outbound(
+        OutboundRequest(room="ops", text=text, sender="bot", client_key="legacy-r"), 2, "2026-12-10"
+    )
+    store.add_outbound_chunk(out_id, 501)
+    store.finish_outbound(out_id, "retryable", "telegram error 429", "2026-12-10")
+    store.close()
+    conn = sqlite3.connect(config.state_dir / "stagedoor.sqlite")
+    try:
+        conn.execute("ALTER TABLE outbound DROP COLUMN markdown")
+        conn.execute("ALTER TABLE outbound DROP COLUMN fallback_plain")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    async with running(config) as h:
+        result = await h.call("send", room="ops", text=text, sender="bot", client_key="legacy-r")
+        assert result["platform_message_ids"] == [501, 9001]
+        assert h.fake.methods == ["sendMessage"]
+        assert h.fake.sent[0]["text"][0] == "b"
+        assert "entities" not in h.fake.sent[0]
 
 
 @sync
@@ -925,6 +1215,8 @@ def test_reply_target() -> None:
         ({"room": "ops"}, "text must be a string"),
         ({"room": "ops", "text": "hi", "silent": "yes"}, "silent must be a boolean"),
         ({"room": "ops", "text": "hi", "silent": 0}, "silent must be a boolean"),
+        ({"room": "ops", "text": "hi", "markdown": "yes"}, "markdown must be a boolean"),
+        ({"room": "ops", "text": "hi", "markdown": 1}, "markdown must be a boolean"),
         ({"room": "ops", "text": "hi", "reply_to": True}, "reply_to must be an integer"),
         ({"room": "ops", "text": "hi", "sender": ""}, "sender must be a non-empty string"),
         ({"room": "ops", "text": "hi", "client_key": 5}, "client_key must be a non-empty string"),
@@ -946,10 +1238,18 @@ def test_parse_send_full() -> None:
         "sender": "bob",
         "reply_to": 3,
         "client_key": "k",
+        "markdown": True,
     }
     req = parse_send(fields)
-    assert (req.silent, req.sender, req.reply_to, req.client_key) == (True, "bob", 3, "k")
+    assert (req.silent, req.sender, req.reply_to, req.client_key, req.markdown) == (
+        True,
+        "bob",
+        3,
+        "k",
+        True,
+    )
     assert parse_send({"room": "ops", "text": "hi", "silent": None}).silent is False
+    assert parse_send({"room": "ops", "text": "hi", "markdown": None}).markdown is False
 
 
 def test_parse_pending() -> None:

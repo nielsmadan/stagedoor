@@ -13,6 +13,7 @@ from stagedoor.model import OutboundRequest
 from stagedoor.telegram import (
     CONTENT_KINDS,
     CONTROL_TOPIC_ID,
+    RICH_MESSAGE_LIMIT,
     Accepted,
     Dropped,
     TelegramClient,
@@ -20,8 +21,11 @@ from stagedoor.telegram import (
     TopicProbe,
     Unsupported,
     classify_update,
+    has_formatting,
+    is_formatting_error,
     send_message_payloads,
     split_text,
+    utf16_len,
 )
 
 TOKEN = "123456:FAKE-token-for-tests"  # noqa: S105 - fake fixture value
@@ -260,6 +264,9 @@ def test_payload_reply_on_first_chunk_only() -> None:
     }
     assert "reply_parameters" not in payloads[1]
     assert payloads[0]["text"].startswith("bot: aaa")
+    assert payloads[0]["entities"] == [{"type": "bold", "offset": 0, "length": 4}]
+    assert "entities" not in payloads[1]
+    assert "parse_mode" not in payloads[0]
 
 
 def test_payload_prefix_pushes_over_limit() -> None:
@@ -267,11 +274,120 @@ def test_payload_prefix_pushes_over_limit() -> None:
     payloads = send_message_payloads(CHANNEL, room("ops"), req, None)
     assert [len(p["text"]) for p in payloads] == [4096, 5]
     assert "".join(p["text"] for p in payloads) == "bot: " + "a" * 4096
+    assert payloads[0]["entities"] == [{"type": "bold", "offset": 0, "length": 4}]
+
+
+def test_payload_plain_sender_literal_special_chars_and_unicode_utf16() -> None:
+    sender = "bot_1 <x> & *y* 🚀"
+    body = "<b>literal</b> _under_ *star* [link](url) ~tilde~ `code` \\slash"
+    req = OutboundRequest(room="ops", text=body, sender=sender)
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, None)
+    assert payload["text"] == f"{sender}: {body}"
+    assert "parse_mode" not in payload
+    assert "rich_message" not in payload
+    assert payload["entities"] == [{"type": "bold", "offset": 0, "length": utf16_len(f"{sender}:")}]
+    assert utf16_len(f"{sender}:") == len(f"{sender}:") + 1
+
+
+def test_payload_plain_sender_split_edge_cases() -> None:
+    split_in_sender = OutboundRequest(room="ops", text="x" * 5000, sender="a" * 5000)
+    chunks = send_message_payloads(CHANNEL, room("ops"), split_in_sender, None)
+    assert chunks[0]["entities"] == [{"type": "bold", "offset": 0, "length": 4096}]
+    assert "entities" not in chunks[1]
+
+    leading_blank = OutboundRequest(room="ops", text="x" * 5000, sender="\n\nbot")
+    blank_chunks = send_message_payloads(CHANNEL, room("ops"), leading_blank, None)
+    assert "entities" not in blank_chunks[0]
+
+
+def test_payload_markdown_digest_without_sender() -> None:
+    digest = (
+        "# Digest\n\n"
+        "- **ok**: 3 checks\n\n"
+        "| item | state |\n| --- | --- |\n| api | up |\n\n"
+        "<details><summary>More</summary>\n\nDetails\n\n</details>"
+    )
+    req = OutboundRequest(room="ops", text=digest, silent=True, markdown=True)
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, 77)
+    assert payload == {
+        "chat_id": -1001234567890,
+        "message_thread_id": 3,
+        "disable_notification": True,
+        "rich_message": {"markdown": digest},
+        "reply_parameters": {"message_id": 77, "allow_sending_without_reply": True},
+    }
+    assert has_formatting(payload) is True
+
+
+def test_payload_markdown_max_length_without_sender_stays_rich() -> None:
+    text = "a" * RICH_MESSAGE_LIMIT
+    req = OutboundRequest(room="ops", text=text, markdown=True)
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, None)
+    assert payload["rich_message"] == {"markdown": text}
+
+
+def test_payload_markdown_escapes_sender_and_keeps_ordinary_punctuation() -> None:
+    req = OutboundRequest(
+        room="ops",
+        text="**body** stays markdown",
+        sender="builder-1.v2 (ops): v1/2!\n\n# fake ==hi== ^sup^ <tag> & *_`~[]$|\\",
+        markdown=True,
+    )
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, None)
+    assert payload["rich_message"] == {
+        "markdown": (
+            "**builder-1.v2 (ops): v1/2! # fake \\=\\=hi\\=\\= \\^sup\\^ "
+            "\\<tag\\> \\& \\*\\_\\`\\~\\[\\]\\$\\|\\\\:**\n\n"
+            "**body** stays markdown"
+        )
+    }
+
+
+def test_payload_markdown_whitespace_only_sender_omits_empty_bold() -> None:
+    req = OutboundRequest(room="ops", text="# hello", sender="  \n  ", markdown=True)
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, None)
+    assert payload["rich_message"] == {"markdown": "# hello"}
+
+
+def test_payload_markdown_trims_sender_whitespace_and_unicode_line_breaks() -> None:
+    req = OutboundRequest(
+        room="ops", text="# hello", sender="  bot \n  \u2028  ops  \x0c", markdown=True
+    )
+    [payload] = send_message_payloads(CHANNEL, room("ops"), req, None)
+    assert payload["rich_message"] == {"markdown": "**bot ops:**\n\n# hello"}
+
+
+def test_payload_markdown_with_sender_overflow_falls_back_to_plain_chunks() -> None:
+    req = OutboundRequest(room="ops", text="a" * RICH_MESSAGE_LIMIT, sender="bot", markdown=True)
+    payloads = send_message_payloads(CHANNEL, room("ops"), req, 12)
+    assert all("rich_message" not in p for p in payloads)
+    assert "".join(p["text"] for p in payloads) == "bot: " + "a" * RICH_MESSAGE_LIMIT
+    assert payloads[0]["entities"] == [{"type": "bold", "offset": 0, "length": 4}]
+    assert payloads[0]["reply_parameters"]["message_id"] == 12
+    assert "reply_parameters" not in payloads[1]
+
+
+def test_payload_force_plain_strips_rich_and_entities() -> None:
+    req = OutboundRequest(room="ops", text="a" * 5000, sender="bot", markdown=True)
+    payloads = send_message_payloads(CHANNEL, room("ops"), req, 77, force_plain=True)
+    assert len(payloads) == 2
+    assert all("rich_message" not in p and "entities" not in p for p in payloads)
+    assert payloads[0]["text"].startswith("bot: ")
+    assert payloads[0]["reply_parameters"]["message_id"] == 77
+    assert "reply_parameters" not in payloads[1]
+    assert has_formatting(payloads[0]) is False
 
 
 def test_payload_empty_text_has_no_payloads() -> None:
-    req = OutboundRequest(room="ops", text="")
-    assert send_message_payloads(CHANNEL, room("ops"), req, 5) == []
+    assert (
+        send_message_payloads(CHANNEL, room("ops"), OutboundRequest(room="ops", text=""), 5) == []
+    )
+    assert (
+        send_message_payloads(
+            CHANNEL, room("ops"), OutboundRequest(room="ops", text="  \n", markdown=True), 5
+        )
+        == []
+    )
 
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -299,6 +415,218 @@ async def test_send_message_success() -> None:
         assert await client.send_message({"chat_id": 1, "text": "hi"}) == 88
     assert str(seen[0].url) == f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     assert json.loads(seen[0].content) == {"chat_id": 1, "text": "hi"}
+
+
+@sync
+async def test_send_rich_message_success_and_malformed_result() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return ok({"message_id": 91, "chat": {"id": 1}, "date": 1765360000})
+
+    client, http = client_for(handler)
+    async with http:
+        assert (
+            await client.send_rich_message({"chat_id": 1, "rich_message": {"markdown": "# Hi"}})
+            == 91
+        )
+    assert str(seen[0].url) == f"https://api.telegram.org/bot{TOKEN}/sendRichMessage"
+    assert json.loads(seen[0].content) == {"chat_id": 1, "rich_message": {"markdown": "# Hi"}}
+
+    bad_client, bad_http = client_for(lambda _r: ok({"chat": {"id": 1}}))
+    async with bad_http:
+        with pytest.raises(TelegramError) as exc:
+            await bad_client.send_rich_message({"chat_id": 1, "rich_message": {"markdown": "# Hi"}})
+    assert exc.value.sent is None
+    assert "sendRichMessage" in str(exc.value)
+    assert_token_absent(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "rich", "expected"),
+    [
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse entities", status=400, sent=False
+            ),
+            False,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse rich_message",
+                status=400,
+                sent=False,
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse rich_message",
+                status=400,
+                sent=False,
+            ),
+            False,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: invalid markdown", status=400, sent=False
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: invalid markdown", status=400, sent=False
+            ),
+            False,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: unsupported start tag", status=400, sent=False
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: too many blocks in rich message",
+                status=400,
+                sent=False,
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: message is too long", status=400, sent=False
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: message is too long", status=400, sent=False
+            ),
+            False,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: RICH_MESSAGE_INVALID", status=400, sent=False
+            ),
+            True,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: Can't find end of Bold entity at byte offset 12",
+                status=400,
+                sent=False,
+            ),
+            False,
+            True,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse reply parameters",
+                status=400,
+                sent=False,
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse inline keyboard button",
+                status=400,
+                sent=False,
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: failed to parse request body",
+                status=400,
+                sent=False,
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse URL", status=400, sent=False
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: chat not found", status=400, sent=False
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: message thread not found", status=400, sent=False
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: not enough rights", status=400, sent=False
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError(
+                "telegram error 400: Bad Request: can't parse entities", status=400, sent=None
+            ),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram error 401: Unauthorized", status=401, sent=False),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram error 403: Forbidden", status=403, sent=False),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram error 404: Not Found", status=404, sent=False),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram error 429: Too Many Requests", status=429, sent=False),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram error 500: invalid markdown", status=500, sent=None),
+            True,
+            False,
+        ),
+        (
+            TelegramError("telegram request failed: ReadTimeout", status=None, sent=None),
+            True,
+            False,
+        ),
+    ],
+)
+def test_is_formatting_error(error: TelegramError, rich: bool, expected: bool) -> None:
+    assert is_formatting_error(error, rich=rich) is expected
 
 
 @sync
@@ -558,6 +886,25 @@ async def test_server_error_is_uncertain() -> None:
     body = {"ok": False, "error_code": 500, "description": "Internal Server Error"}
     exc = await raised(failing(httpx.Response(500, json=body)))
     assert (exc.status, exc.sent) == (500, None)
+    assert_token_absent(exc)
+
+
+@pytest.mark.parametrize(
+    ("http_status", "body_code"),
+    [(502, 400), (400, 500), (200, 400), (429, 400), (400, 429)],
+)
+@sync
+async def test_mismatched_http_status_and_error_code_remains_uncertain(
+    http_status: int, body_code: int
+) -> None:
+    body = {
+        "ok": False,
+        "error_code": body_code,
+        "description": "Bad Request: can't parse entities",
+    }
+    exc = await raised(failing(httpx.Response(http_status, json=body)))
+    assert (exc.status, exc.sent) == (body_code, None)
+    assert is_formatting_error(exc, rich=True) is False
     assert_token_absent(exc)
 
 

@@ -39,4 +39,10 @@ def test_inbound_json_has_every_field() -> None:
 
 def test_outbound_request_defaults() -> None:
     req = OutboundRequest(room="ops", text="hi")
-    assert (req.silent, req.sender, req.reply_to, req.client_key) == (False, None, None, None)
+    assert (req.silent, req.sender, req.reply_to, req.client_key, req.markdown) == (
+        False,
+        None,
+        None,
+        None,
+        False,
+    )

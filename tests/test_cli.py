@@ -65,7 +65,12 @@ def test_send_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["send", "--help"])
     assert raised.value.code == 0
-    assert "usage: stagedoor send" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "usage: stagedoor send" in out
+    assert "--markdown" in out
+    assert "32768 characters and 500 blocks" in out
+    assert "not MarkdownV2" in out
+    assert "<details><summary>More</summary>" in out
 
 
 NEEDLE = "123456:SECRET-NEEDLE-VALUE"
@@ -293,6 +298,28 @@ def test_send_text_names_result_room_and_repeat(
         make_deps(FakeServe({"send": result})),
     )
     assert (code, out) == (0, f"{line}\n")
+
+
+def test_send_markdown_passes_flag(capsys: pytest.CaptureFixture[str], config_path: Path) -> None:
+    fake = FakeServe({"send": SENT})
+    code, out, _ = run(
+        capsys,
+        ["send", "ops", "# Hi", "--markdown", "--from", "digest", "--config", str(config_path)],
+        make_deps(fake),
+    )
+    assert (code, out) == (0, "sent 4 to ops\n")
+    assert fake.calls == [
+        (
+            "send",
+            {
+                "room": "ops",
+                "text": "# Hi",
+                "silent": False,
+                "sender": "digest",
+                "markdown": True,
+            },
+        )
+    ]
 
 
 def test_send_reads_stdin_when_text_omitted(

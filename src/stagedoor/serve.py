@@ -54,6 +54,8 @@ from stagedoor.telegram import (
     TelegramError,
     Unsupported,
     classify_update,
+    has_formatting,
+    is_formatting_error,
     send_message_payloads,
 )
 from stagedoor.timing import backoff, day, iso, utc_now
@@ -71,12 +73,13 @@ SHUTDOWN_GRACE = 10.0
 RETENTION = timedelta(days=30)
 PRUNE_INTERVAL = 24 * 3600.0
 NOTICE_TEXT = "Only text messages are supported for now."
-SEND_FIELDS = frozenset({"room", "text", "silent", "sender", "reply_to", "client_key"})
+SEND_FIELDS = frozenset({"room", "text", "silent", "sender", "reply_to", "client_key", "markdown"})
 
 
 class TelegramAPI(Protocol):
     async def get_updates(self, offset: int) -> list[dict[str, Any]]: ...
     async def send_message(self, payload: Mapping[str, Any]) -> int: ...
+    async def send_rich_message(self, payload: Mapping[str, Any]) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -159,6 +162,7 @@ def stored_request(record: OutboundRecord) -> OutboundRequest:
         sender=record.sender,
         reply_to=record.reply_to,
         client_key=record.client_key,
+        markdown=record.markdown,
     )
 
 
@@ -205,6 +209,9 @@ def parse_send(fields: Mapping[str, Any]) -> OutboundRequest:
     reply_to = fields.get("reply_to")
     if reply_to is not None and not is_int(reply_to):
         raise bad_request("reply_to must be an integer")
+    markdown = False if fields.get("markdown") is None else fields["markdown"]
+    if not isinstance(markdown, bool):
+        raise bad_request("markdown must be a boolean")
     return OutboundRequest(
         room=room,
         text=text,
@@ -212,6 +219,7 @@ def parse_send(fields: Mapping[str, Any]) -> OutboundRequest:
         sender=_optional_string(fields, "sender"),
         reply_to=reply_to,
         client_key=_optional_string(fields, "client_key"),
+        markdown=markdown,
     )
 
 
@@ -282,6 +290,18 @@ def status_response(
 
 def notice_key(item: Unsupported) -> str:
     return item.media_group_id if item.media_group_id is not None else f"message:{item.message_id}"
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    outbound_id: int
+    room: Room
+    req: OutboundRequest
+    reply_to_message_id: int | None
+    payloads: list[dict[str, Any]]
+    already: Sequence[int]
+    warnings: list[str]
+    fallback_plain: bool
 
 
 class Server:
@@ -540,13 +560,25 @@ class Server:
             raise ProtocolError(UNKNOWN_ROOM, f"unknown room {name!r}", permanent=True)
         return room
 
-    def _payloads(self, room: Room, req: OutboundRequest) -> tuple[list[dict[str, Any]], list[str]]:
+    def _payloads(
+        self, room: Room, req: OutboundRequest, *, force_plain: bool = False
+    ) -> tuple[list[dict[str, Any]], int | None, list[str]]:
         channel = self._config.channels[room.channel]
         target = None if req.reply_to is None else self._store.inbound_by_id(req.reply_to)
         reply_to_message_id, warnings = reply_target(room, req.reply_to, target)
         for warning in warnings:
             log.warning("room %s: %s", room.name, warning)
-        return send_message_payloads(channel, room, req, reply_to_message_id), warnings
+        payloads = send_message_payloads(
+            channel, room, req, reply_to_message_id, force_plain=force_plain
+        )
+        if req.markdown and not force_plain and payloads and "rich_message" not in payloads[0]:
+            warning = (
+                "message with sender label exceeds 32768 characters for rich Markdown; "
+                "sent as plain text"
+            )
+            log.warning("room %s: %s", room.name, warning)
+            warnings.append(warning)
+        return payloads, reply_to_message_id, warnings
 
     async def _op_send(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         req = parse_send(fields)
@@ -557,14 +589,27 @@ class Server:
         if record is not None:
             log.info("outbound #%d: client_key repeated; returning the stored result", record.id)
             return {**stored_outcome(record), "warnings": []}
-        payloads, warnings = self._payloads(room, req)
+        payloads, reply_to_message_id, warnings = self._payloads(room, req)
         outbound_id = self._store.start_outbound(req, len(payloads), self._now())
-        return await self._send(outbound_id, room, payloads, (), warnings)
+        job = _Delivery(
+            outbound_id=outbound_id,
+            room=room,
+            req=req,
+            reply_to_message_id=reply_to_message_id,
+            payloads=payloads,
+            already=(),
+            warnings=warnings,
+            fallback_plain=False,
+        )
+        return await self._send(job)
 
     async def _resume(self, record: OutboundRecord) -> dict[str, Any]:
+        req = stored_request(record)
         try:
             room = self._room(record.room)
-            payloads, warnings = self._payloads(room, stored_request(record))
+            payloads, reply_to_message_id, warnings = self._payloads(
+                room, req, force_plain=record.fallback_plain
+            )
             if len(payloads) != record.chunks_total:
                 raise ProtocolError(
                     SEND_FAILED,
@@ -575,6 +620,8 @@ class Server:
         except ProtocolError as exc:
             self._store.finish_outbound(record.id, "failed", exc.message, self._now())
             raise
+        if record.fallback_plain:
+            warnings.append("Telegram rejected formatting earlier; sent as plain text")
         self._store.reopen_outbound(record.id)
         log.info(
             "outbound #%d: client_key repeated; resuming after %d of %d chunk(s)",
@@ -582,69 +629,96 @@ class Server:
             len(record.platform_message_ids),
             record.chunks_total,
         )
-        return await self._send(record.id, room, payloads, record.platform_message_ids, warnings)
+        job = _Delivery(
+            outbound_id=record.id,
+            room=room,
+            req=req,
+            reply_to_message_id=reply_to_message_id,
+            payloads=payloads,
+            already=record.platform_message_ids,
+            warnings=warnings,
+            fallback_plain=record.fallback_plain,
+        )
+        return await self._send(job)
 
-    async def _send(
-        self,
-        outbound_id: int,
-        room: Room,
-        payloads: list[dict[str, Any]],
-        already: Sequence[int],
-        warnings: list[str],
-    ) -> dict[str, Any]:
-        lock = self._room_locks[room.name]
+    async def _send(self, job: _Delivery) -> dict[str, Any]:
+        lock = self._room_locks[job.room.name]
         try:
             await lock.acquire()
         except asyncio.CancelledError:
             self._store.finish_outbound(
-                outbound_id, "retryable", "cancelled before sending", self._now()
+                job.outbound_id, "retryable", "cancelled before sending", self._now()
             )
             raise
         try:
-            ids = await self._deliver(outbound_id, self._clients[room.channel], payloads, already)
+            ids = await self._deliver(job, self._clients[job.room.channel])
         except Exception as exc:
             if not isinstance(exc, ProtocolError):
-                self._store.finish_outbound(outbound_id, "uncertain", "internal error", self._now())
+                self._store.finish_outbound(
+                    job.outbound_id, "uncertain", "internal error", self._now()
+                )
             raise
         finally:
             lock.release()
         return {
-            "id": outbound_id,
-            "room": room.name,
+            "id": job.outbound_id,
+            "room": job.room.name,
             "repeated": False,
             "platform_message_ids": ids,
-            "warnings": warnings,
+            "warnings": job.warnings,
         }
 
-    async def _deliver(
-        self,
-        outbound_id: int,
-        client: TelegramAPI,
-        payloads: list[dict[str, Any]],
-        already: Sequence[int],
-    ) -> list[int]:
-        sent = list(already)
+    async def _deliver(self, job: _Delivery, client: TelegramAPI) -> list[int]:
+        sent = list(job.already)
+        payloads = job.payloads
+        fallback_plain = job.fallback_plain
         attempt = 0
         waited = 0.0
+        channel = self._config.channels[job.room.channel]
         while len(sent) < len(payloads):
+            payload = payloads[len(sent)]
             try:
-                message_id = await client.send_message(payloads[len(sent)])
+                message_id = await (
+                    client.send_rich_message(payload)
+                    if "rich_message" in payload
+                    else client.send_message(payload)
+                )
             except TelegramError as exc:
+                if (
+                    not fallback_plain
+                    and not sent
+                    and has_formatting(payload)
+                    and is_formatting_error(exc, rich="rich_message" in payload)
+                ):
+                    payloads = send_message_payloads(
+                        channel, job.room, job.req, job.reply_to_message_id, force_plain=True
+                    )
+                    self._store.switch_outbound_to_plain(job.outbound_id, len(payloads))
+                    fallback_plain = True
+                    job.warnings.append(f"Telegram rejected formatting ({exc}); sent as plain text")
+                    log.warning(
+                        "outbound #%d: formatting rejected (%s); "
+                        "falling back to plain text (%d chunk(s))",
+                        job.outbound_id,
+                        exc,
+                        len(payloads),
+                    )
+                    continue
                 delay = send_retry_delay(exc, attempt, waited)
                 if delay is None:
                     state, error = send_failure(exc)
-                    self._store.finish_outbound(outbound_id, state, str(exc), self._now())
-                    log.warning("outbound #%d %s: %s", outbound_id, state, exc)
+                    self._store.finish_outbound(job.outbound_id, state, str(exc), self._now())
+                    log.warning("outbound #%d %s: %s", job.outbound_id, state, exc)
                     raise error from None
-                log.info("outbound #%d: retrying in %.0f s (%s)", outbound_id, delay, exc)
-                await self._pause_before_retry(outbound_id, delay, str(exc))
+                log.info("outbound #%d: retrying in %.0f s (%s)", job.outbound_id, delay, exc)
+                await self._pause_before_retry(job.outbound_id, delay, str(exc))
                 attempt += 1
                 waited += delay
                 continue
-            self._store.add_outbound_chunk(outbound_id, message_id)
+            self._store.add_outbound_chunk(job.outbound_id, message_id)
             sent.append(message_id)
-        self._store.finish_outbound(outbound_id, "sent", None, self._now())
-        log.info("outbound #%d sent in %d chunk(s)", outbound_id, len(sent))
+        self._store.finish_outbound(job.outbound_id, "sent", None, self._now())
+        log.info("outbound #%d sent in %d chunk(s)", job.outbound_id, len(sent))
         return sent
 
     async def _pause_before_retry(self, outbound_id: int, delay: float, reason: str) -> None:
