@@ -6,6 +6,19 @@ User-facing changes to stagedoor. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.3.0 - 2027-01-01
+
+### Features
+
+- Manage forum topics and report lost topics and dropped topic IDs (#5)
+- Include commit hash in --version for untagged git archives (#7)
+- Add rename-topic command (#8)
+- Add --markdown option and bold sender labels (#9)
+
+### Fixes
+
+- Document backing up the store before an upgrade (#11)
+
 ## 0.2.0 - 2026-12-22
 
 ### Features
