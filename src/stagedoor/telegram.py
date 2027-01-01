@@ -359,6 +359,16 @@ class TelegramClient:
             )
         return result
 
+    async def edit_forum_topic(self, chat_id: int, topic_id: int, name: str) -> None:
+        timeout = httpx.Timeout(SEND_READ_TIMEOUT, connect=CONNECT_TIMEOUT)
+        result = await self._call(
+            "editForumTopic",
+            {"chat_id": chat_id, "message_thread_id": topic_id, "name": name},
+            timeout,
+        )
+        if result is not True:
+            raise TelegramError("telegram editForumTopic did not return true", sent=None)
+
     async def probe_forum_topic(self, chat_id: int, topic_id: int) -> TopicProbe:
         # Undocumented Bot API check order: copyMessages validates message_thread_id before from_chat_id=0.
         payload = {
