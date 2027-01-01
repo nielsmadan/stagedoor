@@ -42,3 +42,4 @@ class OutboundRequest:
     sender: str | None = None
     reply_to: int | None = None
     client_key: str | None = None
+    markdown: bool = False

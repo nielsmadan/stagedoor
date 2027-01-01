@@ -10,7 +10,7 @@ from stagedoor.database import Database
 from stagedoor.model import InboundMessage, OutboundRequest
 from stagedoor.telegram import Accepted, Dropped
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE inbound (
@@ -36,6 +36,8 @@ CREATE TABLE outbound (
     text TEXT NOT NULL,
     silent INTEGER NOT NULL,
     reply_to INTEGER,
+    markdown INTEGER NOT NULL DEFAULT 0,
+    fallback_plain INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     state TEXT NOT NULL CHECK (
         state IN ('pending', 'sent', 'retryable', 'failed', 'uncertain', 'interrupted')
@@ -96,6 +98,8 @@ class OutboundRecord:
     platform_message_ids: tuple[int, ...]
     error: str | None
     finished_at: str | None
+    markdown: bool = False
+    fallback_plain: bool = False
 
 
 def _inbound(row: sqlite3.Row) -> InboundMessage:
@@ -127,12 +131,27 @@ def _outbound(row: sqlite3.Row) -> OutboundRecord:
         platform_message_ids=tuple(json.loads(row["platform_message_ids"])),
         error=row["error"],
         finished_at=row["finished_at"],
+        markdown=bool(row["markdown"]),
+        fallback_plain=bool(row["fallback_plain"]),
     )
 
 
 class Store(Database):
     def __init__(self, path: Path) -> None:
         super().__init__(path, SCHEMA, SCHEMA_VERSION, "store")
+        try:
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                with self._transaction() as conn:
+                    conn.execute(
+                        "ALTER TABLE outbound ADD COLUMN markdown INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.execute(
+                        "ALTER TABLE outbound ADD COLUMN fallback_plain INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.execute("PRAGMA user_version = 2")
+        except BaseException:
+            self._conn.close()
+            raise
 
     @staticmethod
     def _set_offset(conn: sqlite3.Connection, channel: str, update_id: int) -> None:
@@ -225,8 +244,8 @@ class Store(Database):
         with self._transaction() as conn:
             cursor = conn.execute(
                 "INSERT INTO outbound (client_key, room, sender, text, silent, reply_to, "
-                "created_at, state, chunks_total, platform_message_ids) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, '[]')",
+                "markdown, fallback_plain, created_at, state, chunks_total, platform_message_ids) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, '[]')",
                 (
                     req.client_key,
                     req.room,
@@ -234,12 +253,21 @@ class Store(Database):
                     req.text,
                     int(req.silent),
                     req.reply_to,
+                    int(req.markdown),
                     at,
                     chunks_total,
                 ),
             )
         assert cursor.lastrowid is not None  # noqa: S101 - set after INSERT
         return cursor.lastrowid
+
+    def switch_outbound_to_plain(self, id: int, chunks_total: int) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE outbound SET fallback_plain = 1, chunks_total = ? "
+                "WHERE id = ? AND state = 'pending' AND platform_message_ids = '[]'",
+                (chunks_total, id),
+            )
 
     def add_outbound_chunk(self, id: int, platform_message_id: int) -> None:
         with self._transaction() as conn:

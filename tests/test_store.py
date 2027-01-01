@@ -194,6 +194,7 @@ def test_outbound_lifecycle_with_chunks(store: Store) -> None:
     assert (record.id, record.state, record.chunks_total) == (out_id, "pending", 2)
     assert (record.room, record.sender, record.text) == ("ops", "builder-1", "body")
     assert (record.silent, record.reply_to, record.created_at) == (True, 4, T0)
+    assert (record.markdown, record.fallback_plain) == (False, False)
     assert record.platform_message_ids == ()
     store.add_outbound_chunk(out_id, 501)
     store.add_outbound_chunk(out_id, 502)
@@ -401,7 +402,7 @@ def test_status_summarises_store(store: Store) -> None:
         out_id = store.start_outbound(OutboundRequest(room="ops", text="x", client_key=key), 1, T0)
         store.finish_outbound(out_id, state, None, T1)
     status = store.status()
-    assert status["schema_version"] == 1
+    assert status["schema_version"] == 2
     assert status["pending_inbound"] == 1
     assert status["outbound_problems"] == {
         "failed": 1,
@@ -419,7 +420,7 @@ def test_status_summarises_store(store: Store) -> None:
 
 def test_status_of_empty_store(store: Store) -> None:
     assert store.status() == {
-        "schema_version": 1,
+        "schema_version": 2,
         "channels": {},
         "pending_inbound": 0,
         "drops": {},
@@ -431,10 +432,57 @@ def test_status_of_empty_store(store: Store) -> None:
 def test_newer_user_version_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "stagedoor.sqlite"
     conn = sqlite3.connect(path)
-    conn.execute("PRAGMA user_version = 2")
+    conn.execute("PRAGMA user_version = 3")
     conn.close()
     with pytest.raises(RuntimeError, match="newer"):
         Store(path)
+
+
+def test_upgrade_from_v1_preserves_outbound_and_defaults_formatting_flags(tmp_path: Path) -> None:
+    path = tmp_path / "stagedoor.sqlite"
+    initial = Store(path)
+    out_id = initial.start_outbound(
+        OutboundRequest(room="ops", text="legacy body", sender="bot", client_key="legacy-1"),
+        2,
+        T0,
+    )
+    initial.add_outbound_chunk(out_id, 501)
+    initial.finish_outbound(out_id, "retryable", "telegram error 429", T1)
+    initial.close()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("ALTER TABLE outbound DROP COLUMN markdown")
+        conn.execute("ALTER TABLE outbound DROP COLUMN fallback_plain")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    upgraded = Store(path)
+    record = upgraded.outbound_by_key("legacy-1")
+    assert record is not None
+    assert (record.id, record.room, record.sender, record.text) == (
+        out_id,
+        "ops",
+        "bot",
+        "legacy body",
+    )
+    assert (record.state, record.chunks_total, record.platform_message_ids) == (
+        "retryable",
+        2,
+        (501,),
+    )
+    assert (record.markdown, record.fallback_plain) == (False, False)
+    assert upgraded.status()["schema_version"] == 2
+    upgraded.close()
+
+
+def test_start_outbound_and_switch_to_plain_persist_flags(store: Store) -> None:
+    req = OutboundRequest(room="ops", text="# hi", sender="bot", client_key="md-1", markdown=True)
+    out_id = store.start_outbound(req, 1, T0)
+    record = store.outbound_by_key("md-1")
+    assert record is not None
+    assert (record.markdown, record.fallback_plain, record.chunks_total) == (True, False, 1)
+    store.switch_outbound_to_plain(out_id, 3)
+    switched = store.outbound_by_key("md-1")
+    assert switched is not None
+    assert (switched.markdown, switched.fallback_plain, switched.chunks_total) == (True, True, 3)
 
 
 def test_reopen_keeps_data(tmp_path: Path) -> None:

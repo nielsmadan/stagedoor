@@ -51,6 +51,7 @@ class FakeTelegram:
     polls: asyncio.Queue[Poll] = field(default_factory=asyncio.Queue)
     offsets: list[int] = field(default_factory=list)
     sent: list[dict[str, Any]] = field(default_factory=list)
+    methods: list[str] = field(default_factory=list)
     script: list[SendResult] = field(default_factory=list)
     gate: asyncio.Event | None = None
     next_id: int = 9000
@@ -62,7 +63,8 @@ class FakeTelegram:
             raise item
         return item
 
-    async def send_message(self, payload: Mapping[str, Any]) -> int:
+    async def _send(self, method: str, payload: Mapping[str, Any]) -> int:
+        self.methods.append(method)
         self.sent.append(dict(payload))
         if self.gate is not None:
             await self.gate.wait()
@@ -73,6 +75,12 @@ class FakeTelegram:
             self.next_id += 1
             return self.next_id
         return item
+
+    async def send_message(self, payload: Mapping[str, Any]) -> int:
+        return await self._send("sendMessage", payload)
+
+    async def send_rich_message(self, payload: Mapping[str, Any]) -> int:
+        return await self._send("sendRichMessage", payload)
 
 
 @dataclass

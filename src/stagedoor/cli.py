@@ -53,6 +53,26 @@ COMMANDS = {
 EXIT_UNKNOWN_ROOM = 3
 EXIT_UNREACHABLE = 4
 
+SEND_EPILOG = """\
+Formatting:
+  Plain text is the default: bodies and --from labels stay literal. With --from,
+  the sender label is emphasized in bold automatically (including relayed replies).
+
+  With --markdown, the body is sent as Telegram rich Markdown (sendRichMessage),
+  not MarkdownV2. Supports headings (# Title), bold (**bold**), lists (- item),
+  tables (| col | val |), and collapsible details (<details><summary>More</summary>,
+  blank line, content, blank line, </details>). Rich Markdown supports arbitrary
+  HTML and media, so only pass --markdown for trusted formatted content; --from
+  stays escaped and literal.
+  Limits: 32768 characters and 500 blocks (longer plain text splits at 4096).
+  If Telegram definitively rejects formatting, the original is sent once as
+  plain text with a warning. See README for a full multi-line digest example.
+
+Examples:
+  stagedoor send ops '**Deploy complete** — 3 checks green' --markdown
+  stagedoor send ops --from digest --markdown '# Digest'
+"""
+
 
 def read_stdin() -> str:
     if sys.stdin.isatty():
@@ -92,7 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {cli_version()}")
     commands = parser.add_subparsers(dest="command")
     for name, summary in COMMANDS.items():
-        sub = commands.add_parser(name, help=summary, description=summary)
+        if name == "send":
+            sub = commands.add_parser(
+                name,
+                help=summary,
+                description=summary,
+                epilog=SEND_EPILOG,
+                formatter_class=argparse.RawDescriptionHelpFormatter,
+            )
+        else:
+            sub = commands.add_parser(name, help=summary, description=summary)
         if name in {"serve", "relay", "doctor"}:
             add_common(sub, json_flag=False)
         elif name == "rooms":
@@ -134,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--from", dest="sender", metavar="LABEL", help="sender label prefix")
             sub.add_argument("--reply-to", type=int, metavar="ID", help="inbound message id")
             sub.add_argument("--key", metavar="KEY", help="idempotency key")
+            sub.add_argument(
+                "--markdown",
+                action="store_true",
+                help="send body as Telegram rich Markdown (not MarkdownV2)",
+            )
     return parser
 
 
@@ -175,6 +209,7 @@ def run_send(args: argparse.Namespace, deps: Deps) -> int:
         "sender": args.sender,
         "reply_to": args.reply_to,
         "client_key": args.key,
+        **({"markdown": True} if args.markdown else {}),
     }
     result = call_serve(config, deps, "send", {k: v for k, v in fields.items() if v is not None})
     if isinstance(result, ConnectionError):

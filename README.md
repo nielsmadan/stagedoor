@@ -121,7 +121,7 @@ Top level:
 ```
 stagedoor serve        [--config PATH]
 stagedoor relay        [--config PATH]
-stagedoor send         ROOM [TEXT] [--silent] [--from LABEL] [--reply-to ID] [--key KEY] [--json] [--config PATH]
+stagedoor send         ROOM [TEXT] [--silent] [--from LABEL] [--reply-to ID] [--key KEY] [--markdown] [--json] [--config PATH]
 stagedoor status       [--ids] [--json] [--config PATH]
 stagedoor rooms        [--json] [--config PATH]
 stagedoor create-topic ROOM [--title TITLE] [--channel CHANNEL] [--json] [--config PATH]
@@ -134,7 +134,26 @@ stagedoor --version
 
 **relay** takes its own lock; a second relay exits 1. SIGTERM or SIGINT stops it. It deletes its records of delivered and parked messages older than 30 days, and it removes every channel's `token_env` variable from the environment it passes to callboard and command bridges.
 
-**send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; longer than 4096 is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the text with `LABEL: `. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`. When a repeated `--key` returns the earlier result and nothing is sent, it prints `already sent ID to ROOM (repeated --key; nothing sent)`. In both lines `ROOM` is the room the message went to, which for a repeated key can differ from the room you named; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
+**send** posts to a room through serve. The text is the argument, or stdin when omitted. It must contain non-whitespace text and be at most 32768 characters; plain text longer than 4096 characters is split into several Telegram messages. `--silent` sends without a notification. `--from LABEL` prefixes the message with `LABEL:` emphasized in bold automatically (as do relayed agent replies), while keeping the label text and ordinary unmarked bodies completely literal. `--markdown` opts into Telegram rich Markdown via `sendRichMessage` (not MarkdownV2), sending up to 32768 characters and 500 blocks in a single message; headings (`# Heading`), bold (`**bold**`), lists (`- item`), tables (`| col | val |`), and collapsible details (`<details><summary>More</summary>`, blank line, content, blank line, `</details>`) are supported. Rich Markdown can contain arbitrary HTML and media, so only pass `--markdown` for trusted formatted content; `--from` remains escaped and literal. If a `--markdown` message with `--from` exceeds 32768 characters, it is sent as plain chunks with a bold sender label and a warning. If Telegram definitively rejects formatting (a well-formed 400 formatting, rich-message, entity, length, or block-limit error on `--markdown`, or an entity error on an unmarked `--from` send), stagedoor sends the original once as plain text and prints a warning. `--reply-to ID` threads the message to an inbound message by the ID stored in stagedoor (the `#N` in the callboard header), not Telegram's own ID. An unknown ID or one from another room sends without a reply and prints a warning. `--key` makes the send safe to repeat; see [Delivery](#delivery). On success it prints `sent ID to ROOM`, or the result with `--json`. When a repeated `--key` returns the earlier result and nothing is sent, it prints `already sent ID to ROOM (repeated --key; nothing sent)`. In both lines `ROOM` is the room the message went to, which for a repeated key can differ from the room you named; that `ID` is the outbound id of your send, a different number from the inbound `#N` that `--reply-to` takes. With no `TEXT` on a terminal, `send` says on stderr that it is reading stdin and waits for end of input (Ctrl-D).
+
+```sh
+stagedoor send ops '**Deploy complete** — 3 checks green' --markdown
+stagedoor send ops --from digest --markdown <<'EOF'
+# Daily digest
+
+- **ok**: 3 checks
+
+| item | state |
+| --- | --- |
+| api | up |
+
+<details><summary>More</summary>
+
+Optional details here.
+
+</details>
+EOF
+```
 
 **status** shows each channel's last poll and last error, the count of inbound messages not yet acknowledged, drops today by reason (including the topic number of the last dropped message when one is present), and outbound sends in a problem state. Pass `--ids` to also show the last dropped chat and sender IDs; `serve` omits chat and sender IDs unless `--ids` is requested.
 

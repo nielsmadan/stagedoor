@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,6 +13,52 @@ from stagedoor.timing import iso
 
 API_BASE = "https://api.telegram.org"
 MESSAGE_LIMIT = 4096
+RICH_MESSAGE_LIMIT = 32768
+RICH_SENDER_ESCAPE_CHARS = frozenset("\\*_~`[]<>&$|=^")
+ENTITY_ERROR_PHRASES: tuple[str, ...] = (
+    "can't parse entities",
+    "cannot parse entities",
+    "failed to parse entities",
+    "invalid entity",
+    "bad entity",
+    "wrong entity",
+    "entity bounds",
+    "entities_too_long",
+)
+RICH_ERROR_PHRASES: tuple[str, ...] = (
+    "can't parse rich message",
+    "cannot parse rich message",
+    "can't parse rich_message",
+    "cannot parse rich_message",
+    "can't parse markdown",
+    "cannot parse markdown",
+    "can't parse html",
+    "cannot parse html",
+    "failed to parse rich message",
+    "failed to parse rich_message",
+    "failed to parse markdown",
+    "failed to parse html",
+    "invalid markdown",
+    "invalid html",
+    "invalid rich message",
+    "invalid rich_message",
+    "unsupported start tag",
+    "unsupported end tag",
+    "unsupported tag",
+    "unsupported block",
+    "unclosed tag",
+    "unexpected end tag",
+    "too many blocks",
+    "rich message is invalid",
+    "rich message is too long",
+    "rich_message_invalid",
+    "rich_message_markdown_invalid",
+    "rich_message_too_big",
+    "rich_message_too_long",
+    "message is too long",
+    "message_too_long",
+)
+ENTITY_END_ERROR_RE = re.compile(r"can(?:'t|not) find end of [^\n]*entity")
 TOPIC_NAME_MAX = 128
 CONTROL_TOPIC_ID = 2_147_483_647
 PROBE_FROM_CHAT_ID = 0
@@ -224,24 +271,75 @@ def split_text(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     return [chunk for chunk in chunks if chunk.strip()]
 
 
-def send_message_payloads(
-    channel: TelegramChannel,
-    room: Room,
-    req: OutboundRequest,
-    reply_to_message_id: int | None,
-) -> list[dict[str, Any]]:
-    body = req.text if req.sender is None else f"{req.sender}: {req.text}"
-    base: dict[str, Any] = {"chat_id": channel.chat_id}
-    if room.topic_id is not None:
-        base["message_thread_id"] = room.topic_id
-    if req.silent:
-        base["disable_notification"] = True
-    payloads = [{**base, "text": chunk} for chunk in split_text(body)]
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def has_formatting(payload: Mapping[str, Any]) -> bool:
+    return "rich_message" in payload or "entities" in payload
+
+
+def _format_rich_markdown(text: str, sender: str | None) -> str:
+    if sender is None:
+        return text
+    single_line = " ".join(part.strip() for part in sender.splitlines() if part.strip())
+    if not single_line:
+        return text
+    escaped = "".join(f"\\{ch}" if ch in RICH_SENDER_ESCAPE_CHARS else ch for ch in single_line)
+    return f"**{escaped}:**\n\n{text}"
+
+
+def _sender_bold_entity(first_text: str, sender: str) -> dict[str, Any] | None:
+    label = f"{sender}:"
+    prefix = (
+        label
+        if first_text.startswith(label)
+        else first_text
+        if label.startswith(first_text)
+        else None
+    )
+    if prefix is None:
+        return None
+    length = utf16_len(prefix)
+    return {"type": "bold", "offset": 0, "length": length} if length > 0 else None
+
+
+def _attach_reply(payloads: list[dict[str, Any]], reply_to_message_id: int | None) -> None:
     if payloads and reply_to_message_id is not None:
         payloads[0]["reply_parameters"] = {
             "message_id": reply_to_message_id,
             "allow_sending_without_reply": True,
         }
+
+
+def send_message_payloads(
+    channel: TelegramChannel,
+    room: Room,
+    req: OutboundRequest,
+    reply_to_message_id: int | None,
+    *,
+    force_plain: bool = False,
+) -> list[dict[str, Any]]:
+    base: dict[str, Any] = {"chat_id": channel.chat_id}
+    if room.topic_id is not None:
+        base["message_thread_id"] = room.topic_id
+    if req.silent:
+        base["disable_notification"] = True
+    if req.markdown and not force_plain:
+        if not req.text.strip():
+            return []
+        markdown = _format_rich_markdown(req.text, req.sender)
+        if len(markdown) <= RICH_MESSAGE_LIMIT:
+            payloads = [{**base, "rich_message": {"markdown": markdown}}]
+            _attach_reply(payloads, reply_to_message_id)
+            return payloads
+    body = req.text if req.sender is None else f"{req.sender}: {req.text}"
+    payloads = [{**base, "text": chunk} for chunk in split_text(body)]
+    if payloads and req.sender is not None and not force_plain:
+        entity = _sender_bold_entity(payloads[0]["text"], req.sender)
+        if entity is not None:
+            payloads[0]["entities"] = [entity]
+    _attach_reply(payloads, reply_to_message_id)
     return payloads
 
 
@@ -258,6 +356,17 @@ class TelegramError(Exception):
         self.status = status
         self.retry_after = retry_after
         self.sent = sent
+
+
+def is_formatting_error(error: TelegramError, *, rich: bool = False) -> bool:
+    if error.sent is not False or error.status != CLIENT_ERROR:
+        return False
+    lower = str(error).lower()
+    if any(phrase in lower for phrase in ENTITY_ERROR_PHRASES):
+        return True
+    if ENTITY_END_ERROR_RE.search(lower) is not None:
+        return True
+    return rich and any(phrase in lower for phrase in RICH_ERROR_PHRASES)
 
 
 def _transport_error(exc: httpx.HTTPError | httpx.InvalidURL) -> TelegramError:
@@ -281,13 +390,16 @@ def _result(response: httpx.Response) -> Any:
     well_formed = isinstance(body, dict) and body.get("ok") is False and is_int(code)
     if is_int(code):
         status = code
+    definitive_client_error = (
+        well_formed and response.status_code == status and CLIENT_ERROR <= status < SERVER_ERROR
+    )
     retry_after = params.get("retry_after") if isinstance(params, dict) else None
     detail = description if isinstance(description, str) else f"HTTP {response.status_code}"
     return TelegramError(
         f"telegram error {status}: {detail}",
         status=status,
         retry_after=float(retry_after) if is_number(retry_after) else None,
-        sent=False if well_formed and CLIENT_ERROR <= status < SERVER_ERROR else None,
+        sent=False if definitive_client_error else None,
     )
 
 
@@ -323,13 +435,19 @@ class TelegramClient:
             raise TelegramError("telegram getUpdates result is not a list")
         return result
 
-    async def send_message(self, payload: Mapping[str, Any]) -> int:
+    async def _send(self, method: str, payload: Mapping[str, Any]) -> int:
         timeout = httpx.Timeout(SEND_READ_TIMEOUT, connect=CONNECT_TIMEOUT)
-        result = await self._call("sendMessage", payload, timeout)
+        result = await self._call(method, payload, timeout)
         message_id = result.get("message_id") if isinstance(result, dict) else None
         if not is_int(message_id):
-            raise TelegramError("telegram sendMessage result has no message_id", sent=None)
+            raise TelegramError(f"telegram {method} result has no message_id", sent=None)
         return message_id
+
+    async def send_message(self, payload: Mapping[str, Any]) -> int:
+        return await self._send("sendMessage", payload)
+
+    async def send_rich_message(self, payload: Mapping[str, Any]) -> int:
+        return await self._send("sendRichMessage", payload)
 
     async def _simple(self, method: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         timeout = httpx.Timeout(SEND_READ_TIMEOUT, connect=CONNECT_TIMEOUT)
