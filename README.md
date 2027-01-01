@@ -48,6 +48,10 @@ command -v stagedoor callboard bellhop   # note these directories for the launch
 
 For the `callboard` bridge, `callboard` and `bellhop` must be on the `PATH` of the relay.
 
+**Back up the store before an upgrade.** Stop `serve`, then make a secure offline copy of `stagedoor.sqlite` in the configured `state_dir`, with any matching `stagedoor.sqlite-wal` and `stagedoor.sqlite-shm` files beside it. The first start of `serve` under v0.3.0 migrates the store to schema 2, which v0.2.0 refuses to open.
+
+To roll back, stop `serve`, set the upgraded database aside, sidecars included, restore only the matching backup set, and start v0.2.0. Messages stored after the backup was taken are not in the snapshot.
+
 ## Set up a Telegram channel
 
 1. In Telegram, message BotFather, send `/newbot`, and keep the token it gives you.
