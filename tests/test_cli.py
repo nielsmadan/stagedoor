@@ -84,11 +84,13 @@ class FakeTelegram:
         default_factory=lambda: {"message_thread_id": 42, "name": "ops"}
     )
     create_error: TelegramError | None = None
+    edit_error: TelegramError | None = None
     fail: str | None = None
     bot_id: int | None = 99
     tokens: list[str] = field(default_factory=list)
     probed: list[tuple[int, int]] = field(default_factory=list)
     created: list[tuple[int, str]] = field(default_factory=list)
+    edited: list[tuple[int, int, str]] = field(default_factory=list)
     get_chat_calls: list[int] = field(default_factory=list)
 
     async def get_me(self) -> dict[str, Any]:
@@ -129,6 +131,11 @@ class FakeTelegram:
         if self.create_error is not None:
             raise self.create_error
         return {**self.create_result, "name": name}
+
+    async def edit_forum_topic(self, chat_id: int, topic_id: int, name: str) -> None:
+        self.edited.append((chat_id, topic_id, name))
+        if self.edit_error is not None:
+            raise self.edit_error
 
 
 class FakeServe:
@@ -1170,3 +1177,193 @@ def test_status_ids_against_old_serve_exits_1(
     )
     assert (code, out) == (1, "")
     assert err == "stagedoor: bad_request: unknown field include_ids\n"
+
+
+def test_rename_topic_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["rename-topic", "--help"])
+    assert raised.value.code == 0
+    assert "usage: stagedoor rename-topic" in capsys.readouterr().out
+
+
+def test_rename_topic_success_plain_and_json(
+    capsys: pytest.CaptureFixture[str], config_path: Path
+) -> None:
+    before = config_path.read_text()
+    tg = FakeTelegram()
+    code, out, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "Operations", "--config", str(config_path)],
+        make_deps(FakeServe(), telegram=tg),
+    )
+    assert (code, err) == (0, "")
+    assert tg.edited == [(-100123, 7, "Operations")]
+    assert tg.created == []
+    assert out == "renamed topic 7 for room ops on channel tg to 'Operations'\n"
+    assert config_path.read_text() == before
+
+    code, out, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "x" * 128, "--json", "--config", str(config_path)],
+        make_deps(FakeServe(), telegram=tg),
+    )
+    assert (code, err) == (0, "")
+    assert tg.edited == [(-100123, 7, "Operations"), (-100123, 7, "x" * 128)]
+    assert json.loads(out) == {
+        "ok": True,
+        "room": "ops",
+        "channel": "tg",
+        "topic_id": 7,
+        "title": "x" * 128,
+    }
+    assert config_path.read_text() == before
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["rename-topic", "", "--title", "Operations"], "room name must not be empty"),
+        (["rename-topic", "   ", "--title", "Operations"], "room name must not be empty"),
+        (["rename-topic", "alerts", "--title", "Operations"], "unknown room 'alerts'"),
+        (
+            ["rename-topic", "general", "--title", "Operations"],
+            "room 'general' uses the General topic and cannot be renamed",
+        ),
+        (["rename-topic", "ops", "--title", ""], "topic title must be 1 to 128 characters"),
+        (["rename-topic", "ops", "--title", "   "], "topic title must be 1 to 128 characters"),
+        (["rename-topic", "ops", "--title", "x" * 129], "topic title must be 1 to 128 characters"),
+    ],
+)
+def test_rename_topic_usage_errors(
+    capsys: pytest.CaptureFixture[str], config_path: Path, argv: list[str], expected: str
+) -> None:
+    tg = FakeTelegram()
+    code, out, err = run(
+        capsys, [*argv, "--config", str(config_path)], make_deps(FakeServe(), telegram=tg)
+    )
+    assert (code, out) == (2, "")
+    assert expected in err
+    assert tg.edited == []
+    assert tg.created == []
+
+
+def test_rename_topic_refusal_fails_cleanly(
+    capsys: pytest.CaptureFixture[str], config_path: Path
+) -> None:
+    tg = FakeTelegram(
+        edit_error=TelegramError(
+            "telegram error 400: Bad Request: not enough rights to manage topics",
+            status=400,
+            sent=False,
+        )
+    )
+    code, out, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "Operations", "--json", "--config", str(config_path)],
+        make_deps(FakeServe(), telegram=tg),
+    )
+    assert code == 1
+    assert tg.edited == [(-100123, 7, "Operations")]
+    assert tg.created == []
+    assert "not enough rights to manage topics" in err
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert payload["error"]["uncertain"] is False
+    assert "not enough rights to manage topics" in payload["error"]["message"]
+
+
+def test_rename_topic_uncertain_failure_does_not_retry_and_warns_may_have_renamed(
+    capsys: pytest.CaptureFixture[str], config_path: Path
+) -> None:
+    tg = FakeTelegram(edit_error=TelegramError("telegram request failed: ReadTimeout", sent=None))
+    code, out, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "Operations", "--json", "--config", str(config_path)],
+        make_deps(FakeServe(), telegram=tg),
+    )
+    assert code == 1
+    assert tg.edited == [(-100123, 7, "Operations")]
+    assert "topic may have been renamed" in err
+    assert "check the chat before trying again" in err
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert payload["error"]["uncertain"] is True
+
+
+def test_rename_topic_missing_config_token_or_env_file_is_usage(
+    capsys: pytest.CaptureFixture[str], config_path: Path, tmp_path: Path
+) -> None:
+    code, _, err = run(
+        capsys,
+        [
+            "rename-topic",
+            "ops",
+            "--title",
+            "Operations",
+            "--config",
+            str(tmp_path / "missing.toml"),
+        ],
+        make_deps(FakeServe()),
+    )
+    assert code == 2
+    assert err.startswith("stagedoor: cannot read config")
+
+    config_path.parent.joinpath("env").write_text("")
+    code, _, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "Operations", "--config", str(config_path)],
+        make_deps(FakeServe()),
+    )
+    assert code == 2
+    assert "TG_TOKEN" in err
+
+    config_path.parent.joinpath("env").unlink()
+    code, _, err = run(
+        capsys,
+        ["rename-topic", "ops", "--title", "Operations", "--config", str(config_path)],
+        make_deps(FakeServe()),
+    )
+    assert code == 2
+    assert "cannot read env file" in err
+
+
+def test_rename_topic_never_leaks_token_with_real_client(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    config_path: Path,
+) -> None:
+    real_async_client = httpx.AsyncClient
+    mode = {"value": "error"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if mode["value"] == "error":
+            raise httpx.ConnectError(f"boom {request.url}")
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    monkeypatch.setattr(
+        "stagedoor.cli.httpx.AsyncClient",
+        lambda: real_async_client(transport=httpx.MockTransport(handler)),
+    )
+    deps = Deps(
+        env={},
+        clock=lambda: NOW,
+        which=lambda name: f"/bin/{name}",
+        make_client=TelegramClient,
+        call=FakeServe({"status": STATUS}),
+    )
+    with caplog.at_level("DEBUG"):
+        code_err = main(
+            ["rename-topic", "ops", "--title", "Operations", "--config", str(config_path)], deps
+        )
+        out_err = capsys.readouterr()
+
+        mode["value"] = "ok"
+        code_ok = main(
+            ["rename-topic", "ops", "--title", "Operations", "--config", str(config_path)], deps
+        )
+        out_ok = capsys.readouterr()
+
+    assert (code_err, code_ok) == (1, 0)
+    combined = out_err.out + out_err.err + out_ok.out + out_ok.err + caplog.text
+    assert NEEDLE not in combined

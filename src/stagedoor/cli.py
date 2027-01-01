@@ -46,6 +46,7 @@ COMMANDS = {
     "status": "show the state of serve",
     "rooms": "list the configured rooms",
     "create-topic": "create a Telegram forum topic for a room",
+    "rename-topic": "rename a configured room's Telegram forum topic",
     "doctor": "check the configuration and connectivity",
 }
 
@@ -115,6 +116,15 @@ def build_parser() -> argparse.ArgumentParser:
                 "--channel",
                 metavar="CHANNEL",
                 help="channel name (required when the room is not configured)",
+            )
+        elif name == "rename-topic":
+            add_common(sub, json_flag=True)
+            sub.add_argument("room", help="configured room name")
+            sub.add_argument(
+                "--title",
+                required=True,
+                metavar="TITLE",
+                help=f"new topic title in Telegram (1-{TOPIC_NAME_MAX} characters)",
             )
         elif name == "send":
             add_common(sub, json_flag=True)
@@ -347,18 +357,14 @@ class _TopicInput:
     title: str
 
 
-def _prepare_topic_input(args: argparse.Namespace, deps: Deps) -> _TopicInput | None:
-    config = load(args, deps)
-    if config is None:
-        return None
-    target = _resolve_topic_target(config, args.room, args.channel)
-    if target is None:
-        return None
-    room, channel_name = target
-    title = args.title if args.title is not None else args.room
+def _validate_topic_title(title: str) -> str | None:
     if not title.strip() or len(title) > TOPIC_NAME_MAX:
         say(f"topic title must be 1 to {TOPIC_NAME_MAX} characters")
         return None
+    return title
+
+
+def _resolve_channel_token(config: Config, channel_name: str, deps: Deps) -> tuple[int, str] | None:
     try:
         env = merged_env(config, deps.env, deps.read_text)
     except ConfigError as exc:
@@ -372,11 +378,29 @@ def _prepare_topic_input(args: argparse.Namespace, deps: Deps) -> _TopicInput | 
             f"(channels.{channel_name}.token_env) is not set"
         )
         return None
+    return channel.chat_id, token
+
+
+def _prepare_topic_input(args: argparse.Namespace, deps: Deps) -> _TopicInput | None:
+    config = load(args, deps)
+    if config is None:
+        return None
+    target = _resolve_topic_target(config, args.room, args.channel)
+    if target is None:
+        return None
+    room, channel_name = target
+    title = _validate_topic_title(args.title if args.title is not None else args.room)
+    if title is None:
+        return None
+    creds = _resolve_channel_token(config, channel_name, deps)
+    if creds is None:
+        return None
+    chat_id, token = creds
     return _TopicInput(
         room=room,
         room_name=args.room,
         channel_name=channel_name,
-        chat_id=channel.chat_id,
+        chat_id=chat_id,
         token=token,
         title=title,
     )
@@ -454,6 +478,97 @@ def run_create_topic(args: argparse.Namespace, deps: Deps) -> int:
         )
         print(f"add to [rooms.{target.room_name}]:")
         print(config_line)
+    return 0
+
+
+@dataclass(frozen=True)
+class _RenameTopicInput:
+    room_name: str
+    channel_name: str
+    chat_id: int
+    topic_id: int
+    token: str
+    title: str
+
+
+def _resolve_rename_topic_target(config: Config, room_name: str) -> tuple[Room, int] | None:
+    if not room_name.strip():
+        say("room name must not be empty")
+        return None
+    room = config.rooms.get(room_name)
+    if room is None:
+        say(f"unknown room {room_name!r}")
+        return None
+    if room.topic_id is None:
+        say(f"room {room.name!r} uses the General topic and cannot be renamed")
+        return None
+    return room, room.topic_id
+
+
+def _prepare_rename_topic_input(args: argparse.Namespace, deps: Deps) -> _RenameTopicInput | None:
+    config = load(args, deps)
+    if config is None:
+        return None
+    target = _resolve_rename_topic_target(config, args.room)
+    if target is None:
+        return None
+    room, topic_id = target
+    title = _validate_topic_title(args.title)
+    if title is None:
+        return None
+    creds = _resolve_channel_token(config, room.channel, deps)
+    if creds is None:
+        return None
+    chat_id, token = creds
+    return _RenameTopicInput(
+        room_name=room.name,
+        channel_name=room.channel,
+        chat_id=chat_id,
+        topic_id=topic_id,
+        token=token,
+        title=title,
+    )
+
+
+async def _execute_rename_topic(target: _RenameTopicInput, deps: Deps) -> tuple[str, bool] | None:
+    async with httpx.AsyncClient() as http:
+        client = deps.make_client(target.token, http)
+        try:
+            await client.edit_forum_topic(target.chat_id, target.topic_id, target.title)
+        except TelegramError as exc:
+            if exc.sent is None:
+                message = (
+                    f"{exc}; the topic may have been renamed — check the chat before trying again"
+                )
+                return message, True
+            return str(exc), False
+    return None
+
+
+def run_rename_topic(args: argparse.Namespace, deps: Deps) -> int:
+    configure_logging()
+    target = _prepare_rename_topic_input(args, deps)
+    if target is None:
+        return EXIT_USAGE
+    error = asyncio.run(_execute_rename_topic(target, deps))
+    if error is not None:
+        message, uncertain = error
+        return _report_topic_error(message, uncertain=uncertain, as_json=args.json)
+    if args.json:
+        emit(
+            {
+                "ok": True,
+                "room": target.room_name,
+                "channel": target.channel_name,
+                "topic_id": target.topic_id,
+                "title": target.title,
+            }
+        )
+    else:
+        print(
+            f"renamed topic {target.topic_id} for room {target.room_name} "
+            f"on channel {target.channel_name} to {target.title!r}"
+        )
     return 0
 
 
@@ -600,6 +715,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Deps], int]] = {
     "status": run_status,
     "rooms": run_rooms,
     "create-topic": run_create_topic,
+    "rename-topic": run_rename_topic,
     "doctor": run_doctor,
 }
 

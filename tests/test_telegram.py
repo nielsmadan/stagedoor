@@ -387,6 +387,66 @@ async def test_create_forum_topic_transport_error_hides_token() -> None:
 
 
 @sync
+async def test_edit_forum_topic_posts_exact_payload() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return ok(True)
+
+    client, http = client_for(handler)
+    async with http:
+        await client.edit_forum_topic(-100123, 7, "Ops Renamed")
+
+    assert len(seen) == 1
+    assert str(seen[0].url) == f"https://api.telegram.org/bot{TOKEN}/editForumTopic"
+    assert json.loads(seen[0].content) == {
+        "chat_id": -100123,
+        "message_thread_id": 7,
+        "name": "Ops Renamed",
+    }
+
+
+@pytest.mark.parametrize("result", [False, None, 1, {"ok": True}])
+@sync
+async def test_edit_forum_topic_rejects_non_true_result_as_uncertain(result: Any) -> None:
+    client, http = client_for(lambda _request: ok(result))
+    async with http:
+        with pytest.raises(TelegramError) as info:
+            await client.edit_forum_topic(-100123, 7, "Ops Renamed")
+    assert info.value.sent is None
+    assert_token_absent(info.value)
+
+
+@sync
+async def test_edit_forum_topic_refusal_and_uncertain_errors() -> None:
+    refusal = httpx.Response(
+        400,
+        json={
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: not enough rights to manage topics",
+        },
+    )
+    client, http = client_for(lambda _request: refusal)
+    async with http:
+        with pytest.raises(TelegramError) as refused:
+            await client.edit_forum_topic(-100123, 7, "Ops Renamed")
+    assert (refused.value.status, refused.value.sent) == (400, False)
+    assert_token_absent(refused.value)
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timed out {request.url}")
+
+    client, http = client_for(timeout_handler)
+    async with http:
+        with pytest.raises(TelegramError) as uncertain:
+            await client.edit_forum_topic(-100123, 7, "Ops Renamed")
+    assert (uncertain.value.status, uncertain.value.sent) == (None, None)
+    assert_token_absent(uncertain.value)
+
+
+@sync
 async def test_probe_forum_topic_pins_exact_payload_and_classifies_responses() -> None:
     seen: list[httpx.Request] = []
     responses = [
