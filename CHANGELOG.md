@@ -6,6 +6,12 @@ User-facing changes to stagedoor. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.4.0 - 2027-01-02
+
+### Features
+
+- Add temporary discussions to callboard rooms (migrates the relay store, no downgrade) (#13)
+
 ## 0.3.0 - 2027-01-01
 
 ### Features
