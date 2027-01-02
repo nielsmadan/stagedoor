@@ -19,8 +19,10 @@ just test           # pytest -q, no coverage
 just format         # ruff format (writes)
 just build          # sdist, then the wheel built from that sdist
 just check-dist     # build, install each archive in a fresh venv and smoke-test the CLI
-just release --dry-run   # curtains release preview; never run a real release unasked
+just release --dry-run   # curtains release preview
 ```
+
+Release only when asked to, or when releasing is your role.
 
 Run one test with `uv run --locked pytest tests/test_store.py::test_name -q`.
 
