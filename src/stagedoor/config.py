@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
+from unicodedata import normalize
 
 from stagedoor.guards import is_int, is_number
 from stagedoor.paths import default_state_dir, home_dir
@@ -12,6 +13,9 @@ from stagedoor.paths import default_state_dir, home_dir
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MAX_SOCKET_BYTES = 100
 DEFAULT_SOCKET_MODE = 0o600
+DISCUSSION_ID_LENGTH = 8
+CALLBOARD_KEYS = ("members", "group", "discussion_idle_seconds")
+MAX_IDLE_SECONDS = 365 * 24 * 3600
 
 
 class ConfigError(Exception):
@@ -33,7 +37,12 @@ Channel = TelegramChannel
 class CallboardBridge:
     members: tuple[str, ...]
     group: str
+    discussion_idle_seconds: int | None = None
     kind: ClassVar[str] = "callboard"
+
+    @property
+    def has_discussions(self) -> bool:
+        return self.discussion_idle_seconds is not None
 
 
 @dataclass(frozen=True)
@@ -59,6 +68,7 @@ class RelaySettings:
     callboard_handle: str
     callboard_bin: str
     poll_seconds: float
+    socket: Path
 
 
 @dataclass(frozen=True)
@@ -163,11 +173,23 @@ def _bridge_group(name: str, table: Mapping[str, Any], where: str) -> str:
     return group
 
 
+def _discussion_idle(table: Mapping[str, Any], group: str, where: str) -> int | None:
+    key = "discussion_idle_seconds"
+    if key not in table:
+        return None
+    idle = _integer(table[key], f"{where}{key}")
+    if not 1 <= idle <= MAX_IDLE_SECONDS:
+        raise ConfigError(f"{where}{key} must be from 1 to {MAX_IDLE_SECONDS}")
+    if not HANDLE_RE.match(f"{group}-{'0' * DISCUSSION_ID_LENGTH}"):
+        raise ConfigError(f"{where}group {group!r} is too long to prefix discussion groups")
+    return idle
+
+
 def _parse_bridge(name: str, table: Mapping[str, Any]) -> Bridge | None:
     where = f"rooms.{name}."
     kind = table.get("bridge")
     if kind is None:
-        for key in ("members", "group", "command"):
+        for key in (*CALLBOARD_KEYS, "command"):
             if key in table:
                 raise ConfigError(f"{where}{key} needs a bridge")
         return None
@@ -180,9 +202,9 @@ def _parse_bridge(name: str, table: Mapping[str, Any]) -> Bridge | None:
         for member in members:
             _handle(member, f"{where}members entry")
         group = _bridge_group(name, table, where)
-        return CallboardBridge(members=members, group=group)
+        return CallboardBridge(members, group, _discussion_idle(table, group, where))
     if kind == "command":
-        for key in ("members", "group"):
+        for key in CALLBOARD_KEYS:
             if key in table:
                 raise ConfigError(f'{where}{key} is only valid for bridge = "callboard"')
         command = _string_list(table, "command", where)
@@ -194,7 +216,11 @@ def _parse_bridge(name: str, table: Mapping[str, Any]) -> Bridge | None:
 
 def _parse_room(name: str, table: Mapping[str, Any], channels: Mapping[str, Channel]) -> Room:
     where = f"rooms.{name}."
-    _reject_unknown(table, {"channel", "topic_id", "bridge", "members", "group", "command"}, where)
+    _reject_unknown(
+        table,
+        {"channel", "topic_id", "bridge", "command", *CALLBOARD_KEYS},
+        where,
+    )
     channel = _string(table, "channel", where)
     if channel not in channels:
         raise ConfigError(f"{where}channel names unknown channel {channel!r}")
@@ -210,21 +236,26 @@ def _parse_room(name: str, table: Mapping[str, Any], channels: Mapping[str, Chan
 def _parse_relay(table: Mapping[str, Any], state_dir: Path, paths: _Paths) -> RelaySettings:
     where = "relay."
     _reject_unknown(
-        table, {"state_dir", "callboard_handle", "callboard_bin", "poll_seconds"}, where
+        table, {"state_dir", "socket", "callboard_handle", "callboard_bin", "poll_seconds"}, where
     )
     poll = table.get("poll_seconds", 5)
     if not is_number(poll) or not math.isfinite(poll) or poll <= 0:
         raise ConfigError("relay.poll_seconds must be a positive number")
-    relay_dir = table.get("state_dir")
+    relay_dir = (
+        paths.resolve(_string(table, "state_dir", where))
+        if "state_dir" in table
+        else state_dir / "relay"
+    )
     return RelaySettings(
-        state_dir=state_dir / "relay"
-        if relay_dir is None
-        else paths.resolve(_string(table, "state_dir", where)),
+        state_dir=relay_dir,
         callboard_handle=_handle(
             _string(table, "callboard_handle", where, "telegram"), "relay.callboard_handle"
         ),
         callboard_bin=_string(table, "callboard_bin", where, "callboard"),
         poll_seconds=float(poll),
+        socket=paths.resolve(_string(table, "socket", where))
+        if "socket" in table
+        else relay_dir / "relay.sock",
     )
 
 
@@ -254,6 +285,40 @@ def _check_unique(channels: Mapping[str, Channel], rooms: Mapping[str, Room]) ->
                 f"rooms.{room.name}.group repeats the group of rooms.{groups[room.bridge.group]}"
             )
         groups[room.bridge.group] = room.name
+
+
+def discussion_rooms(rooms: Mapping[str, Room]) -> dict[str, CallboardBridge]:
+    return {
+        name: room.bridge
+        for name, room in rooms.items()
+        if isinstance(room.bridge, CallboardBridge) and room.bridge.has_discussions
+    }
+
+
+# macOS file systems usually ignore case and how an accent is encoded.
+def _path_key(path: Path) -> str:
+    return normalize("NFD", normalize("NFD", str(path.resolve())).casefold())
+
+
+def relay_shares_socket(config: Config) -> bool:
+    return _path_key(config.relay.socket) == _path_key(config.socket)
+
+
+def _check_discussions(
+    rooms: Mapping[str, Room], relay: RelaySettings, socket: Path, *, socket_is_set: bool
+) -> None:
+    discussions = discussion_rooms(rooms)
+    if relay.socket == socket and (discussions or socket_is_set):
+        raise ConfigError("relay.socket must differ from socket")
+    for name, bridge in discussions.items():
+        if relay.callboard_handle in bridge.members:
+            raise ConfigError(f"rooms.{name}.members must not name relay.callboard_handle")
+    if not discussions:
+        return
+    if len(str(relay.socket).encode()) > MAX_SOCKET_BYTES:
+        raise ConfigError(
+            f"relay socket path is longer than {MAX_SOCKET_BYTES} bytes; set relay.socket"
+        )
 
 
 def parse_config(data: Mapping[str, Any], *, base_dir: Path, env: Mapping[str, str]) -> Config:
@@ -287,6 +352,9 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, env: Mapping[str, s
         name: _parse_room(name, _table(raw_rooms, name, "rooms."), channels) for name in raw_rooms
     }
     _check_unique(channels, rooms)
+    raw_relay = _table(data, "relay", "")
+    relay = _parse_relay(raw_relay, state_dir, paths)
+    _check_discussions(rooms, relay, socket, socket_is_set="socket" in raw_relay)
     return Config(
         state_dir=state_dir,
         socket=socket,
@@ -294,7 +362,7 @@ def parse_config(data: Mapping[str, Any], *, base_dir: Path, env: Mapping[str, s
         env_file=env_file,
         channels=channels,
         rooms=rooms,
-        relay=_parse_relay(_table(data, "relay", ""), state_dir, paths),
+        relay=relay,
     )
 
 

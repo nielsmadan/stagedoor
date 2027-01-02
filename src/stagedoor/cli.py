@@ -19,7 +19,9 @@ from stagedoor.config import (
     Config,
     ConfigError,
     Room,
+    discussion_rooms,
     merged_env,
+    relay_shares_socket,
 )
 from stagedoor.guards import is_int
 from stagedoor.process import (
@@ -29,7 +31,16 @@ from stagedoor.process import (
     load_config_or_report,
     say,
 )
-from stagedoor.protocol import BAD_REQUEST, UNKNOWN_ROOM, Client, ProtocolError, error_response
+from stagedoor.protocol import (
+    BAD_REQUEST,
+    INTERNAL,
+    RELAY_UNREACHABLE,
+    UNKNOWN_ROOM,
+    Client,
+    ProtocolError,
+    error_response,
+)
+from stagedoor.relay.discussions import discussion_bridge
 from stagedoor.telegram import (
     CONTROL_TOPIC_ID,
     TOPIC_NAME_MAX,
@@ -47,8 +58,16 @@ COMMANDS = {
     "rooms": "list the configured rooms",
     "create-topic": "create a Telegram forum topic for a room",
     "rename-topic": "rename a configured room's Telegram forum topic",
+    "discussion": "open, show or close the temporary discussion of a room",
     "doctor": "check the configuration and connectivity",
 }
+
+DISCUSSION_ACTIONS = {
+    "open": "open a discussion with some of the room's members",
+    "status": "show the room's current or latest discussion",
+    "close": "close a discussion and release its members",
+}
+RELAY_TIMEOUT = 180.0
 
 EXIT_UNKNOWN_ROOM = 3
 EXIT_UNREACHABLE = 4
@@ -84,6 +103,10 @@ def call_socket(path: Path, op: str, fields: dict[str, Any]) -> dict[str, Any]:
     return Client(path).call(op, **fields)
 
 
+def call_relay_socket(path: Path, op: str, fields: dict[str, Any]) -> dict[str, Any]:
+    return Client(path, RELAY_TIMEOUT, "relay").call(op, **fields)
+
+
 @dataclass(frozen=True)
 class Deps:
     env: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
@@ -93,6 +116,7 @@ class Deps:
     which: Callable[[str], str | None] = shutil.which
     make_client: Callable[[str, httpx.AsyncClient], Any] = TelegramClient
     call: Callable[[Path, str, dict[str, Any]], dict[str, Any]] = call_socket
+    call_relay: Callable[[Path, str, dict[str, Any]], dict[str, Any]] = call_relay_socket
 
 
 def emit(obj: Any) -> None:
@@ -103,6 +127,23 @@ def add_common(sub: argparse.ArgumentParser, *, json_flag: bool) -> None:
     sub.add_argument("--config", type=Path, metavar="PATH", help="config file")
     if json_flag:
         sub.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+
+def add_discussion_actions(sub: argparse.ArgumentParser) -> None:
+    actions = sub.add_subparsers(dest="action", required=True)
+    for name, summary in DISCUSSION_ACTIONS.items():
+        action = actions.add_parser(name, help=summary, description=summary)
+        add_common(action, json_flag=True)
+        action.add_argument("room", help="room name from the config")
+        if name == "open":
+            action.add_argument(
+                "--members",
+                required=True,
+                metavar="A,B",
+                help="handles to invite, separated by commas, from the members of the room",
+            )
+        elif name == "close":
+            action.add_argument("--id", required=True, help="the discussion ID that open printed")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -124,6 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
             sub = commands.add_parser(name, help=summary, description=summary)
         if name in {"serve", "relay", "doctor"}:
             add_common(sub, json_flag=False)
+        elif name == "discussion":
+            add_discussion_actions(sub)
         elif name == "rooms":
             add_common(sub, json_flag=True)
         elif name == "status":
@@ -302,6 +345,79 @@ def run_status(args: argparse.Namespace, deps: Deps) -> int:
         emit(result)
     else:
         print(format_status(result, deps.clock()))
+    return 0
+
+
+def format_discussion(result: Mapping[str, Any]) -> str:
+    found = result["discussion"]
+    if found is None:
+        return f"room {result['room']}: no discussion in the last 30 days"
+    lines = [
+        f"room {result['room']}: {'open' if result['active'] else 'not open'}",
+        f"discussion {found['id']}: {found['state']}, group {found['group']}",
+        f"members: {', '.join(found['members'])}",
+    ]
+    if found["expires_at"]:
+        lines.append(f"closes at {found['expires_at']} unless somebody writes")
+    if found["close_reason"]:
+        lines.append(f"close reason: {found['close_reason']}")
+    if found["error"]:
+        lines.append(f"problem: {found['error']}")
+    return "\n".join(lines)
+
+
+def describe_unavailable(member: Mapping[str, Any]) -> str:
+    until = f" until {member['until']}" if member["until"] else ""
+    return f"{member['handle']} is {str(member['reason']).replace('_', ' ')}{until}"
+
+
+def ask_relay(config: Config, deps: Deps, op: str, fields: dict[str, Any]) -> dict[str, Any]:
+    if relay_shares_socket(config):
+        raise ConnectionError("the relay has no socket of its own; set relay.socket")
+    return deps.call_relay(config.relay.socket, op, fields)
+
+
+def report_unreachable_relay(
+    config: Config, args: argparse.Namespace, problem: ConnectionError
+) -> int:
+    try:
+        discussion_bridge(config, args.room)
+    except ProtocolError as exc:
+        return report_send_error(exc, as_json=args.json)
+    error = ProtocolError(RELAY_UNREACHABLE, str(problem), permanent=False)
+    report_send_error(error, as_json=args.json)
+    return EXIT_UNREACHABLE
+
+
+def run_discussion(args: argparse.Namespace, deps: Deps) -> int:
+    config = load(args, deps)
+    if config is None:
+        return EXIT_USAGE
+    fields: dict[str, Any] = {"room": args.room}
+    if args.action == "open":
+        fields["members"] = [member.strip() for member in args.members.split(",")]
+    elif args.action == "close":
+        fields["id"] = args.id
+    try:
+        result = ask_relay(config, deps, f"discussion.{args.action}", fields)
+    except ConnectionError as exc:
+        return report_unreachable_relay(config, args, exc)
+    except ProtocolError as exc:
+        if exc.code == INTERNAL and args.action != "status":
+            exc = ProtocolError(
+                INTERNAL,
+                f"{exc.message}; it may have been carried out, check with "
+                f"`stagedoor discussion status {args.room}`",
+                permanent=False,
+            )
+        return report_send_error(exc, as_json=args.json)
+    warnings = [*result["warnings"], *map(describe_unavailable, result["unavailable"])]
+    for warning in warnings:
+        say(f"warning: {warning}")
+    if args.json:
+        emit(result)
+    else:
+        print(format_discussion(result))
     return 0
 
 
@@ -726,6 +842,18 @@ def check_serve(report: Report, config: Config, deps: Deps) -> None:
         report.ok(f"serve answers status (version {result.get('version')})")
 
 
+def check_relay(report: Report, config: Config, deps: Deps) -> None:
+    room = next(iter(discussion_rooms(config.rooms)), None)
+    if room is None:
+        return
+    try:
+        ask_relay(config, deps, "discussion.status", {"room": room})
+    except (ConnectionError, ProtocolError) as exc:
+        report.fail("relay", str(exc))
+    else:
+        report.ok("relay answers discussion requests")
+
+
 def run_doctor(args: argparse.Namespace, deps: Deps) -> int:
     configure_logging()
     report = Report()
@@ -742,6 +870,7 @@ def run_doctor(args: argparse.Namespace, deps: Deps) -> int:
         check_channels(report, config, env, deps)
     check_binaries(report, config, deps)
     check_serve(report, config, deps)
+    check_relay(report, config, deps)
     return EXIT_FAILED if report.failed else 0
 
 
@@ -751,6 +880,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Deps], int]] = {
     "rooms": run_rooms,
     "create-topic": run_create_topic,
     "rename-topic": run_rename_topic,
+    "discussion": run_discussion,
     "doctor": run_doctor,
 }
 

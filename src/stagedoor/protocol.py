@@ -17,6 +17,12 @@ SEND_FAILED = "send_failed"
 SEND_UNCERTAIN = "send_uncertain"
 BUSY = "busy"
 INTERNAL = "internal"
+DISCUSSION_OPEN = "discussion_open"
+STALE_DISCUSSION = "stale_discussion"
+MEMBER_UNAVAILABLE = "member_unavailable"
+CALLBOARD_FAILED = "callboard_failed"
+CLOSE_INCOMPLETE = "close_incomplete"
+RELAY_UNREACHABLE = "relay_unreachable"
 
 
 class ProtocolError(Exception):
@@ -49,10 +55,10 @@ def error_response(error: ProtocolError) -> dict[str, Any]:
     }
 
 
-def error_from_response(response: Mapping[str, Any]) -> ProtocolError:
+def error_from_response(response: Mapping[str, Any], peer: str = "serve") -> ProtocolError:
     error = response.get("error")
     if not isinstance(error, Mapping):
-        return ProtocolError(INTERNAL, "malformed error response from serve", permanent=False)
+        return ProtocolError(INTERNAL, f"malformed error response from {peer}", permanent=False)
     retry_after = error.get("retry_after")
     return ProtocolError(
         str(error.get("code", INTERNAL)),
@@ -77,9 +83,10 @@ def decode(line: bytes) -> dict[str, Any]:
 
 
 class Client:
-    def __init__(self, socket_path: Path, timeout: float = 90.0) -> None:
+    def __init__(self, socket_path: Path, timeout: float = 90.0, peer: str = "serve") -> None:
         self._path = socket_path
         self._timeout = timeout
+        self._peer = peer
 
     def _connect(self) -> socket.socket:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -89,7 +96,7 @@ class Client:
         except OSError as exc:
             sock.close()
             raise ConnectionError(
-                f"serve is not reachable at {self._path}: {exc.strerror or exc}"
+                f"{self._peer} is not reachable at {self._path}: {exc.strerror or exc}"
             ) from None
         return sock
 
@@ -101,18 +108,18 @@ class Client:
                     line = stream.readline()
             except OSError as exc:
                 raise ProtocolError(
-                    INTERNAL, f"connection to serve lost: {exc}", permanent=False
+                    INTERNAL, f"connection to {self._peer} lost: {exc}", permanent=False
                 ) from None
         if not line:
             raise ProtocolError(
-                INTERNAL, "serve closed the connection without a response", permanent=False
+                INTERNAL, f"{self._peer} closed the connection without a response", permanent=False
             )
         try:
             response = decode(line)
         except ProtocolError:
             raise ProtocolError(
-                INTERNAL, "malformed response from serve", permanent=False
+                INTERNAL, f"malformed response from {self._peer}", permanent=False
             ) from None
         if response.get("ok") is True:
             return response
-        raise error_from_response(response)
+        raise error_from_response(response, self._peer)

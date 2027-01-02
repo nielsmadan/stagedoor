@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import timedelta
 from typing import Literal
 
@@ -14,8 +16,10 @@ from stagedoor.relay.bridges import (
     command_argv,
     command_outcome,
     command_stdin,
+    held_recipients,
 )
 from stagedoor.relay.context import Context
+from stagedoor.relay.discussions import Discussions, NotAdmitted
 from stagedoor.relay.history import HistoryError, HistoryFailed, marked_post
 from stagedoor.relay.setup import GroupSetup
 from stagedoor.relay.state import Delivery
@@ -27,6 +31,9 @@ MAX_ATTEMPTS = 5
 RETRY_MIN = 5.0
 RETRY_MAX = 300.0
 PENDING_LIMIT = 50
+NO_DISCUSSION = (
+    "Nobody received this message: no discussion is open for it. If one is open now, send it again."
+)
 
 Step = Literal["deliver", "retry", "ack", "notify", "wait"]
 
@@ -55,7 +62,18 @@ def gives_up(outcome: Outcome, attempts: int) -> bool:
     return outcome.kind == "permanent" or attempts >= MAX_ATTEMPTS
 
 
-def notice_text(msg: InboundMessage, room: Room | None) -> str:
+def has_discussions(room: Room | None) -> bool:
+    return (
+        room is not None
+        and isinstance(room.bridge, CallboardBridge)
+        and room.bridge.has_discussions
+    )
+
+
+def notice_text(msg: InboundMessage, room: Room | None, row: Delivery | None) -> str:
+    never_posted = row is None or (row.discussion_id is None and not row.posted)
+    if has_discussions(room) and never_posted:
+        return NO_DISCUSSION
     bridge = None if room is None else room.bridge
     return f"Could not deliver #{msg.id} to {'a bridge' if bridge is None else bridge.kind}"
 
@@ -65,9 +83,10 @@ def is_stale(row: Delivery | None, msg: InboundMessage) -> bool:
 
 
 class InboundDelivery:
-    def __init__(self, ctx: Context, setup: GroupSetup) -> None:
+    def __init__(self, ctx: Context, setup: GroupSetup, discussions: Discussions) -> None:
         self._ctx = ctx
         self._setup = setup
+        self._discussions = discussions
         self._state = ctx.state
         self._serve = ctx.deps.serve
         self._wait = poll_wait(ctx.config)
@@ -139,21 +158,55 @@ class InboundDelivery:
         bridge: CallboardBridge | CommandBridge,
         row: Delivery | None,
     ) -> Outcome:
+        if row is not None and row.discussion_id is not None:
+            return self._attempt_discussion(msg, room, row)
         if isinstance(bridge, CommandBridge):
             return self._run_command(msg, room, bridge)
-        if row is not None and row.posted:
-            try:
-                found = self._find_post(bridge.group, row.cursor_at_send, msg.id)
-            except HistoryError as exc:
-                if self._ctx.stopping():
-                    return Outcome("stopped")
-                return Outcome("transient", error=str(exc), needs_setup=exc.code in SETUP_CODES)
-            if found is not None:
-                log.info("inbound #%d: already posted as %s; not posting again", msg.id, found)
-                return Outcome("delivered", message_id=found)
+        if bridge.has_discussions:
+            recovered = self._recover(msg, bridge.group, row)
+            return recovered or self._attempt_discussion(msg, room, row)
+        recovered = self._recover(msg, bridge.group, row)
+        if recovered is not None:
+            return recovered
+        members = self._setup.members(room.name)
+        if members is None:
+            return Outcome("transient", error="callboard group is not set up", needs_setup=True)
+        return self._post(msg, room, bridge, members)
+
+    def _attempt_discussion(self, msg: InboundMessage, room: Room, row: Delivery | None) -> Outcome:
+        bound_to = None if row is None else row.discussion_id
+        bound = None if bound_to is None else self._state.discussion(bound_to)
+        if bound is not None:
+            recovered = self._recover(msg, bound.group, row)
+            if recovered is not None:
+                if recovered.kind == "delivered":
+                    self._discussions.report_maybe_away(bound)
+                return recovered
+        try:
+            discussion = self._discussions.admit(msg, bound_to)
+        except NotAdmitted as exc:
+            return Outcome("permanent", error=str(exc), refused=True)
+        problem = self._discussions.check_roster(discussion)
+        if problem is not None:
+            return Outcome("permanent" if problem.final else "transient", error=problem.message)
+        bridge = CallboardBridge(discussion.members, discussion.group)
+        outcome = self._post(msg, room, bridge, discussion.members)
+        self._discussions.report_held(discussion, outcome.held)
+        return outcome
+
+    def _recover(self, msg: InboundMessage, group: str, row: Delivery | None) -> Outcome | None:
+        if row is None or not row.posted:
+            return None
+        try:
+            found = self._find_post(group, row.cursor_at_send, msg.id)
+        except HistoryError as exc:
             if self._ctx.stopping():
                 return Outcome("stopped")
-        return self._post(msg, room, bridge)
+            return Outcome("transient", error=str(exc), needs_setup=exc.code in SETUP_CODES)
+        if found is not None:
+            log.info("inbound #%d: already posted as %s; not posting again", msg.id, found)
+            return Outcome("delivered", message_id=found)
+        return Outcome("stopped") if self._ctx.stopping() else None
 
     def _run_command(self, msg: InboundMessage, room: Room, bridge: CommandBridge) -> Outcome:
         self._state.mark_sending(msg, None, self._ctx.now())
@@ -165,10 +218,9 @@ class InboundDelivery:
         )
         return command_outcome(run)
 
-    def _post(self, msg: InboundMessage, room: Room, bridge: CallboardBridge) -> Outcome:
-        members = self._setup.members(room.name)
-        if members is None:
-            return Outcome("transient", error="callboard group is not set up", needs_setup=True)
+    def _post(
+        self, msg: InboundMessage, room: Room, bridge: CallboardBridge, members: Sequence[str]
+    ) -> Outcome:
         cursor = self._state.cursor(bridge.group).last_message_id
         self._state.mark_sending(msg, cursor, self._ctx.now())
         envelope = self._ctx.callboard.run(
@@ -176,7 +228,7 @@ class InboundDelivery:
         )
         for warning in envelope.warnings:
             log.warning("inbound #%d: callboard: %s", msg.id, warning)
-        return callboard_outcome(envelope)
+        return replace(callboard_outcome(envelope), held=held_recipients(envelope))
 
     def _find_post(self, group: str, after: str | None, inbound_id: int) -> str | None:
         history = self._ctx.history
@@ -200,7 +252,8 @@ class InboundDelivery:
         now = self._ctx.deps.clock()
         if gives_up(outcome, attempts):
             self._state.mark_failed(msg, attempts, iso(now))
-            log.error(
+            log.log(
+                logging.INFO if outcome.refused else logging.ERROR,
                 "inbound #%d: delivery to room %s failed after %d attempt(s): %s",
                 msg.id,
                 msg.room,
@@ -224,7 +277,7 @@ class InboundDelivery:
             self._serve.call(
                 "send",
                 room=msg.room,
-                text=notice_text(msg, room),
+                text=notice_text(msg, room, self._state.delivery(msg.id)),
                 reply_to=msg.id,
                 client_key=f"relay-notice:{msg.id}",
             )

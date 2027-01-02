@@ -8,6 +8,8 @@ from stagedoor.process import EXIT_USAGE
 from stagedoor.protocol import ProtocolError
 from stagedoor.relay.bridges import Callboard, child_env
 from stagedoor.relay.context import Context, RelayDeps
+from stagedoor.relay.control import Control
+from stagedoor.relay.discussions import Discussions
 from stagedoor.relay.history import History
 from stagedoor.relay.inbound import InboundDelivery, poll_wait
 from stagedoor.relay.replies import DirectMessages, ReplyForwarder
@@ -34,6 +36,7 @@ class Relay:
         state: RelayState,
         deps: RelayDeps,
         stopping: Callable[[], bool],
+        control: Control | None = None,
     ) -> None:
         deps = replace(deps, env=child_env(deps.env, config))
         callboard = Callboard(config.relay, deps.runner, deps.env)
@@ -42,8 +45,10 @@ class Relay:
         )
         self._ctx = ctx
         self.setup = GroupSetup(ctx)
-        self.inbound = InboundDelivery(ctx, self.setup)
         self.replies = ReplyForwarder(ctx, self.setup)
+        self.discussions = Discussions(ctx, self.setup)
+        self.inbound = InboundDelivery(ctx, self.setup, self.discussions)
+        self._control = control
         self.dms = DirectMessages(ctx, self.setup)
         self._idle_wait = poll_wait(config)
         self._serve_failures = 0
@@ -78,12 +83,18 @@ class Relay:
     def round(self) -> bool:
         if self.setup.due():
             self.setup.run()
+        self.discussions.sweep()
         if self._ctx.stopping():
             return False
+        if self._control is not None:
+            self._control.answer(self.discussions.handle, self._ctx.stopping)
+            if self._ctx.stopping():
+                return False
         idle = self.inbound.run()
         if self._ctx.stopping():
             return False
         self.replies.run()
+        self.discussions.forward()
         if self._ctx.stopping():
             return False
         self.dms.run()

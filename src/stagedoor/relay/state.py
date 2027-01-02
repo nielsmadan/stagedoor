@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -6,7 +7,7 @@ from typing import Any, Literal
 from stagedoor.database import Database
 from stagedoor.model import InboundMessage
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 THREAD_CURSOR_SCHEMA = """CREATE TABLE thread_cursor (
     "group" TEXT PRIMARY KEY,
@@ -21,6 +22,30 @@ REPLY_DISPOSITION_SCHEMA = """CREATE TABLE reply_disposition (
     PRIMARY KEY ("group", message_id)
 );"""
 
+DISCUSSION_SCHEMA = """CREATE TABLE discussion (
+    id TEXT PRIMARY KEY,
+    room TEXT NOT NULL,
+    "group" TEXT NOT NULL UNIQUE,
+    members TEXT NOT NULL,
+    idle_seconds INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    topic_id INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('opening', 'active', 'closing', 'closed')),
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    last_activity_at TEXT,
+    closing_at TEXT,
+    cutoff_at TEXT,
+    closed_at TEXT,
+    close_reason TEXT,
+    lost_replies INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);"""
+
+DISCUSSION_INDEX = (
+    "CREATE UNIQUE INDEX discussion_unfinished ON discussion (room) WHERE state != 'closed';"
+)
+
 SCHEMA = f"""
 CREATE TABLE delivery (
     inbound_id INTEGER PRIMARY KEY,
@@ -33,6 +58,7 @@ CREATE TABLE delivery (
     posted INTEGER NOT NULL DEFAULT 0,
     recovery_started_at TEXT,
     received_at TEXT,
+    discussion_id TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX delivery_callboard_message ON delivery (callboard_message_id);
@@ -44,6 +70,8 @@ CREATE TABLE cursor (
 );
 {THREAD_CURSOR_SCHEMA}
 {REPLY_DISPOSITION_SCHEMA}
+{DISCUSSION_SCHEMA}
+{DISCUSSION_INDEX}
 CREATE TABLE reply_failures (
     callboard_message_id TEXT PRIMARY KEY,
     error TEXT NOT NULL,
@@ -80,6 +108,7 @@ class Delivery:
     posted: bool
     recovery_started_at: str | None
     received_at: str | None
+    discussion_id: str | None
     updated_at: str
 
 
@@ -99,10 +128,57 @@ class Cursor:
     last_message_id: str | None
 
 
+DiscussionState = Literal["opening", "active", "closing", "closed"]
+CloseReason = Literal["closed", "idle", "open_failed", "roster_changed", "room_changed"]
+
+
+@dataclass(frozen=True)
+class NewDiscussion:
+    id: str
+    room: str
+    group: str
+    members: tuple[str, ...]
+    idle_seconds: int
+    chat_id: int
+    topic_id: int | None
+
+
+@dataclass(frozen=True)
+class Discussion:
+    id: str
+    room: str
+    group: str
+    members: tuple[str, ...]
+    idle_seconds: int
+    chat_id: int
+    topic_id: int | None
+    state: DiscussionState
+    created_at: str
+    activated_at: str | None
+    last_activity_at: str | None
+    closing_at: str | None
+    cutoff_at: str | None
+    closed_at: str | None
+    close_reason: CloseReason | None
+    lost_replies: int
+    error: str | None
+
+
+def _discussion(row: sqlite3.Row) -> Discussion:
+    return Discussion(**{**dict(row), "members": tuple(json.loads(row["members"]))})
+
+
 class RelayState(Database):
     def __init__(self, path: Path) -> None:
         super().__init__(path, SCHEMA, SCHEMA_VERSION, "relay state")
-        if self._conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+        try:
+            self._migrate()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _migrate(self) -> None:
+        if self._version() == 1:
             with self._transaction() as conn:
                 conn.execute("ALTER TABLE delivery ADD COLUMN recovery_started_at TEXT")
                 conn.execute(
@@ -119,6 +195,15 @@ class RelayState(Database):
                     'SELECT "group", initialized, last_message_id FROM cursor'
                 )
                 conn.execute("PRAGMA user_version = 2")
+        if self._version() == 2:  # noqa: PLR2004 - the schema version this step starts from
+            with self._transaction() as conn:
+                conn.execute("ALTER TABLE delivery ADD COLUMN discussion_id TEXT")
+                conn.execute(DISCUSSION_SCHEMA)
+                conn.execute(DISCUSSION_INDEX)
+                conn.execute("PRAGMA user_version = 3")
+
+    def _version(self) -> int:
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     def delivery(self, inbound_id: int) -> Delivery | None:
         row = self._conn.execute(
@@ -295,7 +380,112 @@ class RelayState(Database):
                 "DELETE FROM delivery WHERE state IN ('delivered', 'failed') AND updated_at < ?",
                 (before,),
             ).rowcount
+            old = "SELECT \"group\" FROM discussion WHERE state = 'closed' AND closed_at < ?"
+            for table in ("cursor", "thread_cursor", "reply_disposition"):
+                conn.execute(f'DELETE FROM {table} WHERE "group" IN ({old})', (before,))  # noqa: S608
+            discussions = conn.execute(
+                "DELETE FROM discussion WHERE state = 'closed' AND closed_at < ?", (before,)
+            ).rowcount
             return (
                 finished
+                + discussions
                 + conn.execute("DELETE FROM reply_failures WHERE at < ?", (before,)).rowcount
+            )
+
+    def discussion(self, id: str) -> Discussion | None:
+        return self._one_discussion("id = ?", id)
+
+    def unfinished_discussion(self, room: str) -> Discussion | None:
+        return self._one_discussion("room = ? AND state != 'closed'", room)
+
+    def latest_discussion(self, room: str) -> Discussion | None:
+        return self._one_discussion("room = ? ORDER BY rowid DESC LIMIT 1", room)
+
+    def _one_discussion(self, where: str, value: str) -> Discussion | None:
+        row = self._conn.execute(
+            f"SELECT * FROM discussion WHERE {where}",  # noqa: S608
+            (value,),
+        ).fetchone()
+        return None if row is None else _discussion(row)
+
+    def unfinished_discussions(self) -> list[Discussion]:
+        rows = self._conn.execute(
+            "SELECT * FROM discussion WHERE state != 'closed' ORDER BY rowid"
+        ).fetchall()
+        return [_discussion(row) for row in rows]
+
+    def has_discussion_group(self, group: str) -> bool:
+        return self._one_discussion('"group" = ?', group) is not None
+
+    def reserve_discussion(self, new: NewDiscussion, at: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                'INSERT INTO discussion (id, room, "group", members, idle_seconds, chat_id, '
+                "topic_id, state, created_at) VALUES (:id, :room, :group, :members, "
+                ":idle_seconds, :chat_id, :topic_id, 'opening', :at)",
+                {**asdict(new), "members": json.dumps(new.members), "at": at},
+            )
+
+    def activate_discussion(self, id: str, at: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE discussion SET state = 'active', activated_at = ?, last_activity_at = ? "
+                "WHERE id = ? AND state = 'opening'",
+                (at, at, id),
+            )
+            for table in ("cursor", "thread_cursor"):
+                conn.execute(
+                    f'INSERT INTO {table} ("group", initialized) '  # noqa: S608
+                    'SELECT "group", 1 FROM discussion WHERE id = ?',
+                    (id,),
+                )
+
+    def admit(self, msg: InboundMessage, discussion_id: str, event_at: str, at: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO delivery (inbound_id, room, state, received_at, discussion_id, "
+                "updated_at) VALUES (?, ?, 'sending', ?, ?, ?) "
+                "ON CONFLICT(inbound_id) DO NOTHING",
+                (msg.id, msg.room, msg.received_at, discussion_id, at),
+            )
+            self._touch_discussion(conn, discussion_id, event_at)
+
+    def touch_discussion(self, id: str, event_at: str) -> None:
+        with self._transaction() as conn:
+            self._touch_discussion(conn, id, event_at)
+
+    @staticmethod
+    def _touch_discussion(conn: sqlite3.Connection, id: str, event_at: str) -> None:
+        conn.execute(
+            "UPDATE discussion SET last_activity_at = MAX(last_activity_at, ?) "
+            "WHERE id = ? AND state = 'active'",
+            (event_at, id),
+        )
+
+    def begin_close(
+        self, id: str, reason: CloseReason, *, at: str, cutoff_at: str | None = None
+    ) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE discussion SET state = 'closing', close_reason = ?, closing_at = ?, "
+                "cutoff_at = ? WHERE id = ? AND state IN ('opening', 'active')",
+                (reason, at, cutoff_at, id),
+            )
+
+    def count_lost_reply(self, id: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE discussion SET lost_replies = lost_replies + 1 WHERE id = ?", (id,)
+            )
+
+    def note_discussion_error(self, id: str, error: str) -> None:
+        with self._transaction() as conn:
+            conn.execute("UPDATE discussion SET error = ? WHERE id = ?", (error, id))
+
+    def finish_discussion(self, id: str, error: str | None, at: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE discussion SET state = 'closed', closed_at = ?, error = ? "
+                "WHERE id = ? AND state = 'closing'",
+                (at, error, id),
             )

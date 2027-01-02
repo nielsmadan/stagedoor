@@ -22,6 +22,7 @@ stagedoor holds the chat credentials, polls the chat, and keeps a durable record
 - A **channel** is one chat account: a Telegram bot token and one group chat, plus the Telegram user IDs allowed to speak.
 - A **room** is a place in a channel: one forum topic, or the General topic. A room has a name and optionally a **bridge**.
 - A **bridge** says where inbound messages go. `callboard` posts them into a callboard group whose members are agents. `command` runs a program with the message on stdin. A room without a bridge is send-only: stagedoor can post there, and anything typed there is dropped.
+- A **discussion** is a temporary callboard group for one matter, in a room that opts in. You pick some of the room's members for it, and they are released when it ends; see [Discussions](#discussions).
 - **serve** is the only process that holds tokens. It polls Telegram, stores inbound messages, sends outbound ones, and answers on a Unix socket.
 - **relay** carries stored inbound messages to the bridge and bridge replies back to serve. It never sees a token.
 
@@ -48,9 +49,17 @@ command -v stagedoor callboard bellhop   # note these directories for the launch
 
 For the `callboard` bridge, `callboard` and `bellhop` must be on the `PATH` of the relay.
 
-**Back up the store before an upgrade.** Stop `serve`, then make a secure offline copy of `stagedoor.sqlite` in the configured `state_dir`, with any matching `stagedoor.sqlite-wal` and `stagedoor.sqlite-shm` files beside it. The first start of `serve` under v0.3.0 migrates the store to schema 2, which v0.2.0 refuses to open.
+**Back up the stores before an upgrade.** Each process migrates its own store when it first starts, and an older version refuses a migrated store. Serve and relay have one store each.
+
+For serve, stop `serve`, then make a secure offline copy of `stagedoor.sqlite` in the configured `state_dir`, with any matching `stagedoor.sqlite-wal` and `stagedoor.sqlite-shm` files beside it. The first start of `serve` under v0.3.0 migrates the store to schema 2, which v0.2.0 refuses to open.
 
 To roll back, stop `serve`, set the upgraded database aside, sidecars included, restore only the matching backup set, and start v0.2.0. Messages stored after the backup was taken are not in the snapshot.
+
+The first start of `relay` after v0.3.0 migrates `relay.sqlite`, in the relay's `state_dir`, to schema 3, whether or not a room uses discussions. There is no way back except a backup: stop `relay` and copy `relay.sqlite` with any `-wal` and `-shm` files before the upgrade. To roll back, close every open discussion and stop `relay`. Then restore the complete config from before the upgrade, or remove every room with `discussion_idle_seconds` and the key `relay.socket`, because an older version refuses keys it does not know. Restore the copy and start the older version.
+
+**Never remove only `discussion_idle_seconds`,** neither for a rollback nor in this version, unless you want a room with a fixed member list. Without that key, everybody in `members` joins the room's group for good and is rung by every message.
+
+A restored copy knows nothing of what the relay did since: replies since then can be sent to the topic again once serve has forgotten their keys, and the members of a discussion that was left open stay in its callboard group until you remove them.
 
 ## Set up a Telegram channel
 
@@ -105,17 +114,19 @@ Top level:
 | `channel` | required | Must name a configured channel. |
 | `topic_id` | none, the General topic | Integer. Two rooms may not share a channel and topic. |
 | `bridge` | none, send-only | `"callboard"` or `"command"`. |
-| `members` | required for `callboard` | Non-empty list of callboard handles, each matching `^[a-z0-9][a-z0-9_-]{0,63}$`. |
-| `group` | `tg-<room name>` | Callboard group name, same pattern. Two rooms may not share a group. Set it when the room name does not fit the pattern. |
+| `members` | required for `callboard` | Non-empty list of callboard handles, each matching `^[a-z0-9][a-z0-9_-]{0,63}$`. With `discussion_idle_seconds`, the handles that may be invited; `relay.callboard_handle` is then refused. |
+| `group` | `tg-<room name>` | Callboard group name, same pattern. Two rooms may not share a group. Set it when the room name does not fit the pattern. With `discussion_idle_seconds`, the prefix of every group, at most 55 characters. |
+| `discussion_idle_seconds` | none | Whole number of seconds from 1 to 31536000. Turns on [discussions](#discussions) for the room and closes one after this long without a message. Removing it makes all `members` permanent listeners. |
 | `command` | required for `command` | Non-empty argument list, run without a shell. `{room}` in any argument is replaced by the room name. |
 
-`members` and `group` are only valid with `bridge = "callboard"`, and `command` only with `bridge = "command"`.
+`members`, `group` and `discussion_idle_seconds` are only valid with `bridge = "callboard"`, and `command` only with `bridge = "command"`.
 
 `[relay]`, all optional:
 
 | Key | Default | Validation |
 |---|---|---|
 | `state_dir` | `<state_dir>/relay` | Holds the relay's lock and database. |
+| `socket` | `<relay state_dir>/relay.sock` | The relay's own socket for `discussion`, mode 0600, at most 100 bytes long, different from `socket`. If your `socket` already has the default path, set this key before you turn on discussions. Only used when a room has `discussion_idle_seconds`, or for a discussion left from before you removed it. |
 | `callboard_handle` | `"telegram"` | Handle pattern as above. |
 | `callboard_bin` | `"callboard"` | Looked up on `PATH`. |
 | `poll_seconds` | `5` | A positive number of seconds: how long the relay long-polls serve for new inbound messages, and how long it sleeps when idle. Values above 60 act as 60. |
@@ -130,6 +141,9 @@ stagedoor status       [--ids] [--json] [--config PATH]
 stagedoor rooms        [--json] [--config PATH]
 stagedoor create-topic ROOM [--title TITLE] [--channel CHANNEL] [--json] [--config PATH]
 stagedoor rename-topic ROOM --title TITLE [--json] [--config PATH]
+stagedoor discussion   open ROOM --members A,B [--json] [--config PATH]
+stagedoor discussion   status ROOM [--json] [--config PATH]
+stagedoor discussion   close ROOM --id ID [--json] [--config PATH]
 stagedoor doctor       [--config PATH]
 stagedoor --version
 ```
@@ -167,23 +181,89 @@ EOF
 
 **rename-topic** changes only the title of a configured room's Telegram forum topic (`--title`, 1–128 characters, not blank); it never edits the config file, changes topic icons, or creates a missing topic. Unconfigured rooms and rooms on the General topic are refused with exit 2. In a supergroup, the bot must be an administrator with `can_manage_topics` unless it created the topic. It never retries automatically: if the response is lost, it warns that the topic may have been renamed and to check the chat before trying again.
 
-**doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator (and warns if it lacks `can_manage_topics`), each channel with topic rooms is a forum and its configured topics still exist, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, and serve answers. It prints `ok`, `WARN` or `FAIL` per check (`WARN` does not fail `doctor`). To check whether a topic still exists without posting a visible message, `doctor` calls `copyMessages` with a non-existent source (`from_chat_id = 0`, `message_ids = [1]`), first running a control probe against an impossible topic number; if the control probe does not answer `message thread not found`, `doctor` emits one warning for the channel and reports no room as present or lost. This topic probe rests on undocumented Telegram Bot API validation order and has not been verified against the live Telegram service.
+**discussion** opens, shows and closes the temporary discussion of a room with `discussion_idle_seconds`. It asks the running relay, which answers between its rounds, so an answer can take up to `poll_seconds`, and longer while callboard is slow. If no answer arrives within 3 minutes, `open` or `close` may still have been carried out; `status` tells. See [Discussions](#discussions).
+
+**doctor** checks that the config parses, each token is set and answers `getMe`, no webhook is set, the bot is an administrator (and warns if it lacks `can_manage_topics`), each channel with topic rooms is a forum and its configured topics still exist, `callboard` and `bellhop` are on `PATH` when a room uses the callboard bridge, serve answers, and the relay answers when a room has `discussion_idle_seconds`. It prints `ok`, `WARN` or `FAIL` per check (`WARN` does not fail `doctor`). To check whether a topic still exists without posting a visible message, `doctor` calls `copyMessages` with a non-existent source (`from_chat_id = 0`, `message_ids = [1]`), first running a control probe against an impossible topic number; if the control probe does not answer `message thread not found`, `doctor` emits one warning for the channel and reports no room as present or lost. This topic probe rests on undocumented Telegram Bot API validation order and has not been verified against the live Telegram service.
 
 **--version** prints `stagedoor <version>` for checkouts, checkout-built wheels and sdists, and `git archive` builds from an exact `v<version>` release tag. Builds from an untagged `git archive` (or one with only non-matching tags) print `stagedoor <version>+<first 12 commit hex>`. The package version and `status --json` `version` field stay the plain package version.
 
-With `--json`, `send`, `status`, `rooms`, `create-topic` and `rename-topic` print JSON on stdout. `send` prints `ok`, `id`, `room` (the room the message went to), `repeated` (`true` when a repeated `--key` returned the earlier result and nothing was sent), `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count), `last_drops_today` (channel, then reason, then `{"topic_id"}` — plus `chat_id` and `sender_id` only with `--ids`) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). `create-topic` prints `ok`, `room`, `channel`, `title`, `topic_id`, `config_line` and `warnings` (or `{"ok": false, "error": {"message", "uncertain"}}` on failure). `rename-topic` prints `ok`, `room`, `channel`, `topic_id` and `title` (or `{"ok": false, "error": {"message", "uncertain"}}` on failure). A failed `send --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
+With `--json`, `send`, `status`, `rooms`, `create-topic` and `rename-topic` print JSON on stdout. `send` prints `ok`, `id`, `room` (the room the message went to), `repeated` (`true` when a repeated `--key` returned the earlier result and nothing was sent), `platform_message_ids` and `warnings`. `status` prints `version`, `channels` (per channel `last_poll_at`, `last_error_at`, `last_error`), `pending_inbound`, `drops_today` (channel, then reason, then count), `last_drops_today` (channel, then reason, then `{"topic_id"}` — plus `chat_id` and `sender_id` only with `--ids`) and `outbound_problems` (state to count). `rooms` prints a list of `name`, `channel`, `topic_id` and `bridge` (`null` when send-only). `create-topic` prints `ok`, `room`, `channel`, `title`, `topic_id`, `config_line` and `warnings` (or `{"ok": false, "error": {"message", "uncertain"}}` on failure). `rename-topic` prints `ok`, `room`, `channel`, `topic_id` and `title` (or `{"ok": false, "error": {"message", "uncertain"}}` on failure). `discussion` prints the object shown under [Discussions](#discussions). A failed `send --json` or `discussion --json` prints `{"ok": false, "error": {"code", "message", "permanent", "retry_after"}}`.
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | The operation failed. For `send`: `send_failed`, `send_uncertain`, `busy` or `internal`. For `status`: serve unreachable or returned an error. For `create-topic`: Telegram refused or failed, or the configured room's topic already exists. For `rename-topic`: Telegram refused or failed. For `doctor`: any check failed or the config does not parse. For `serve` and `relay`: another instance is running; serve also exits 1 when it cannot listen on the socket. |
-| 2 | Usage or config error: bad arguments, empty text, an invalid config, missing token or env file for `create-topic` or `rename-topic`, an unconfigured room, General topic, or invalid title for `rename-topic`, or `bad_request` from serve. |
-| 3 | `send` only: `unknown_room`. |
-| 4 | `send` only: serve is not reachable on the socket. |
+| 1 | The operation failed. For `send`: `send_failed`, `send_uncertain`, `busy` or `internal`. For `status`: serve unreachable or returned an error. For `create-topic`: Telegram refused or failed, or the configured room's topic already exists. For `rename-topic`: Telegram refused or failed. For `discussion`: the relay refused or could not finish it. For `doctor`: any check failed or the config does not parse. For `serve` and `relay`: another instance is running; each also exits 1 when it cannot listen on its socket. |
+| 2 | Usage or config error: bad arguments, empty text, an invalid config, missing token or env file for `create-topic` or `rename-topic`, an unconfigured room, General topic, or invalid title for `rename-topic`, a room without discussions or a handle outside `members` for `discussion`, or `bad_request` from serve. |
+| 3 | `send` and `discussion`: `unknown_room`. |
+| 4 | `send`: serve is not reachable on its socket. `discussion`: the relay is not. |
 
 Error codes from `send` on stderr: `bad_request`, `unknown_room`, `send_failed`, `send_uncertain`, `busy`, `internal`. An error with `retry_after` says how long to wait.
+
+## Discussions
+
+A room with a fixed member list rings everybody on every message. A room with `discussion_idle_seconds` rings nobody until you open a discussion with the members you pick, and releases them when the matter is done. One topic can serve many discussions, one at a time.
+
+```toml
+[rooms.desk]
+channel = "home"
+topic_id = 12
+bridge = "callboard"
+members = ["builder-1", "reviewer-1", "writer-1"]   # who may be invited; nobody joins by being listed
+group = "desk"                                       # each discussion gets its own group, desk-<id>
+discussion_idle_seconds = 7200
+```
+
+```sh
+stagedoor discussion open desk --members builder-1,writer-1
+stagedoor discussion status desk
+stagedoor discussion close desk --id 3f9a1c2b
+```
+
+**Open** creates a new closed callboard group with exactly the handles you name and the relay. It opens nothing when a discussion is already open (`discussion_open`) or still closing (`close_incomplete`), when a handle is not in `members`, or when one has not joined callboard. A member who is [away](https://github.com/nielsmadan/callboard/blob/main/docs/user/chat.md#away) is invited and named in `unavailable`; the topic says once that the member was not rung, or may not have been if callboard's answer to a message was lost. Callboard's `[[away.allow_group_rings]]` names exact groups, so it cannot cover the groups of discussions. After `open` has succeeded, write in the topic: only the members of this discussion see the message and are mentioned in it.
+
+**What is delivered.** A message counts for a discussion if it was sent and stored after the discussion opened, compared in whole seconds. Anything else, such as a message in a topic with no open discussion or one that Telegram delivered late, goes to nobody: the topic answers `Nobody received this message: no discussion is open for it. If one is open now, send it again.` It is not delivered later. The comparison uses Telegram's time and this machine's clock, so keep the clock synchronized.
+
+**Close** needs the ID that `open` printed, so that a late close cannot end somebody else's discussion. The relay stops taking messages, removes the members from the group, sends their last replies to the topic and then reports it closed. Closing the latest discussion again succeeds. If a step fails, `close` exits 1 with `close_incomplete` and `retry_after`; the relay keeps trying, and no other discussion opens in the room until the members are out. Two problems do not keep it open and are named in `error` and in the `warnings` of `close`: replies that did not reach the topic, which the relay tries for 15 minutes unless Telegram refuses them for good, and members it could not remove because it is no longer in the group itself.
+
+A discussion also ends by itself, with a notice in the topic:
+
+- `idle`: nobody wrote for `discussion_idle_seconds`. Messages in either direction count, by the time they were written. The period is the one configured when the discussion opened. The relay checks this before it handles anything else, also after a restart, and counts only messages it had handled by then: after an outage longer than the remaining time, the discussion is over even if somebody wrote during the outage. Replies written before that moment are still sent to the topic; messages in the topic get the notice above.
+- `roster_changed`: the group no longer has exactly its members, because somebody left, was added or was removed. The relay checks before each post and every 5 minutes. It removes only the members it invited, and never forwards what others wrote.
+- `room_changed`: the config no longer has the room, its `discussion_idle_seconds` or one of the members, or the room leads to another chat or topic. In the last case, and when the room is gone, the last replies and the notice are not sent and `error` says so.
+
+The groups stay in callboard with their history, where only the relay's handle is left in them. Nobody who joins a later discussion can read an earlier one.
+
+With `--json`, all three print:
+
+```json
+{
+  "ok": true,
+  "room": "desk",
+  "active": true,
+  "discussion": {
+    "id": "3f9a1c2b",
+    "group": "desk-3f9a1c2b",
+    "state": "active",
+    "members": ["builder-1", "writer-1"],
+    "opened_at": "2027-01-02T10:00:00Z",
+    "last_activity_at": "2027-01-02T10:04:12Z",
+    "expires_at": "2027-01-02T12:04:12Z",
+    "closed_at": null,
+    "close_reason": null,
+    "error": null
+  },
+  "unavailable": [{"handle": "writer-1", "reason": "away", "until": "2027-01-02T15:00:00Z"}],
+  "warnings": []
+}
+```
+
+`active` is true only while messages are delivered. `discussion` is the latest one, also after it closed, and `null` when there was none in the last 30 days. `state` is `opening`, `active`, `closing` or `closed`. `close_reason` is `closed`, `open_failed` or one of the three above. `opened_at` and `last_activity_at` are `null` if it never opened, `expires_at` is `null` unless it is active. `reason` is `away` or `not_joined`, and `until` is `null` when callboard knows no end. `warnings` are texts about problems that did not stop the request; without `--json` they go to stderr. Errors, beside those of `send`: `discussion_open`, `stale_discussion`, `member_unavailable`, `callboard_failed`, `close_incomplete` and, with exit code 4, `relay_unreachable`.
+
+If you turn on discussions for a room that had fixed members, its old group stays as it is, and replies in it no longer reach the topic.
+
+**Removing `discussion_idle_seconds` does the opposite of switching discussions off:** an open discussion closes, and then everybody in `members` joins one lasting group and is rung by every message in the topic. To stop discussions without that, remove the room's `bridge`, `members`, `group` and `discussion_idle_seconds`, which makes it send-only, or remove the room.
 
 ## Delivery
 
@@ -195,7 +275,7 @@ The `command` bridge gets one JSON object on stdin with `id`, `channel`, `room`,
 
 **Reply history on upgrade.** The relay resumes its new thread cursor from the existing group cursor. Replies that Callboard 0.4.0 had already hidden before that cursor may have been missed; check the affected Callboard threads manually. A fresh group starts at the latest existing messages. If the first filtered-history lookup fails, it starts from the latest ordinary post instead; an older hidden reply after that post can be forwarded if its parent still maps to a delivered inbound message in the same room. The group and thread streams each keep their own order, but their messages can arrive in a different order relative to one another. An unmapped reply waits while a posted inbound delivery in the room is within 10 minutes of its first post attempt; after that, filtered replies are skipped with a warning. Mapping records are kept for 30 days.
 
-**A callboard room needs a joined member.** The relay posts into callboard as a human handle (`relay.callboard_handle`, joined by the relay itself). `group create` needs at least one member who has joined callboard. A room whose members have not joined stays inactive: its messages are retried, parked after 5 attempts, and a notice is posted in the room. The relay rechecks every few minutes and adds members who join later.
+**A callboard room needs a joined member.** This is about rooms with a fixed member list; in a [discussion](#discussions) nobody is added later. The relay posts into callboard as a human handle (`relay.callboard_handle`, joined by the relay itself). `group create` needs at least one member who has joined callboard. A room whose members have not joined stays inactive: its messages are retried, parked after 5 attempts, and a notice is posted in the room. The relay rechecks every few minutes and adds members who join later.
 
 **Dropped messages.** Serve drops, and counts in `status`, messages from other chats, anonymous admins, bots, users not in `allowed_user_ids`, topics with no room, send-only rooms, edited messages, service messages and malformed updates. Photos, voice, documents and other non-text content are dropped too; in a room with a bridge, serve replies once per message (or album) in the topic with `Only text messages are supported for now.`
 
@@ -242,6 +322,7 @@ launchctl bootout gui/$(id -u)/LABEL                                    # stop a
 ## Security
 
 - **The socket is all-or-nothing.** Serve has no per-operation authorization. Anyone who can open its socket can send to any room under any label, read pending inbound messages and acknowledge them. The only control is the socket file mode.
+- **The relay's socket lets its user open and close discussions** in the rooms that opt in, with the handles listed there, and nothing else. Nothing typed in Telegram can do that.
 - **The token belongs to the user running serve.** That user, and in a shared-user setup every process of that user, can read it from the env file or the process environment, as well as the chat and the database. The socket mode is a convenience, not a boundary between agents of one user.
 - **Callboard posts from the relay's handle are not authenticated.** Anything that can act as that handle can post text that looks like a Telegram message. A relayed message must never count as an approval.
 - **`allowed_user_ids` is the only gate on who can speak.** Everyone listed can reach every room's bridge.
