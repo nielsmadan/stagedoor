@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from conftest import config_from, home_channel
 from stagedoor.config import (
     CallboardBridge,
     CommandBridge,
@@ -210,14 +211,14 @@ def test_command_bridge_refuses_empty_command() -> None:
         parse(data)
 
 
-@pytest.mark.parametrize("key", ["members", "group"])
+@pytest.mark.parametrize("key", ["members", "group", "discussion_idle_seconds"])
 def test_command_room_refuses_callboard_keys(key: str) -> None:
     data = mutated(FULL, ["rooms", "hooks", key], ["alice"] if key == "members" else "tg-x")
     with pytest.raises(ConfigError, match=rf"rooms\.hooks\.{key}"):
         parse(data)
 
 
-@pytest.mark.parametrize("key", ["members", "group", "command"])
+@pytest.mark.parametrize("key", ["members", "group", "discussion_idle_seconds", "command"])
 def test_send_only_room_refuses_bridge_keys(key: str) -> None:
     data = mutated(FULL, ["rooms", "alerts", key], ["alice"] if key != "group" else "tg-x")
     with pytest.raises(ConfigError, match=rf"rooms\.alerts\.{key}"):
@@ -289,7 +290,7 @@ def test_load_config_reports_bad_toml(tmp_path: Path) -> None:
 def test_example_config_parses() -> None:
     path = Path(__file__).parent.parent / "examples" / "config.example.toml"
     config = load_config(path, {"HOME": "/home/alice"})
-    assert set(config.rooms) == {"ops", "hooks", "alerts"}
+    assert set(config.rooms) == {"ops", "desk", "hooks", "alerts"}
     assert isinstance(config.rooms["ops"].bridge, CallboardBridge)
     assert isinstance(config.rooms["hooks"].bridge, CommandBridge)
     assert config.rooms["alerts"].bridge is None
@@ -357,3 +358,78 @@ def test_room_for_unknown_channel_or_chat() -> None:
     config = parse(FULL)
     assert room_for(config, "elsewhere", -1001234567890, 3) is None
     assert room_for(config, "home", 5, 3) is None
+
+
+def discussion_config(
+    relay: dict[str, Any] | None = None, top: dict[str, Any] | None = None, **room: Any
+) -> Config:
+    data = {
+        "state_dir": "/state",
+        **(top or {}),
+        "channels": {"home": home_channel()},
+        "rooms": {
+            "desk": {
+                "channel": "home",
+                "bridge": "callboard",
+                "members": ["ann"],
+                "discussion_idle_seconds": 7200,
+                **room,
+            }
+        },
+        "relay": relay or {},
+    }
+    return config_from(data, Path("/"))
+
+
+def test_discussion_mode_keeps_the_members_and_uses_the_group_as_a_prefix() -> None:
+    config = discussion_config(group="desk")
+    bridge = config.rooms["desk"].bridge
+    assert bridge == CallboardBridge(("ann",), "desk", discussion_idle_seconds=7200)
+    assert config.relay.socket == Path("/state/relay/relay.sock")
+
+
+def test_the_relay_socket_can_be_moved() -> None:
+    assert discussion_config({"socket": "/run/r.sock"}).relay.socket == Path("/run/r.sock")
+
+
+@pytest.mark.parametrize(
+    ("relay", "room", "message"),
+    [
+        ({}, {"discussion_idle_seconds": 0}, "discussion_idle_seconds must be from 1"),
+        ({}, {"discussion_idle_seconds": 10**12}, "discussion_idle_seconds must be from 1"),
+        ({}, {"discussion_idle_seconds": 1.5}, "discussion_idle_seconds must be an integer"),
+        ({}, {"group": "g" * 56}, "is too long to prefix"),
+        ({}, {"members": ["telegram"]}, "must not name relay.callboard_handle"),
+        ({"socket": "/" + "r" * 100}, {}, "relay socket path is longer than 100 bytes"),
+        ({"socket": "/state/serve.sock"}, {}, "relay.socket must differ from socket"),
+    ],
+    ids=["zero", "huge", "fraction", "prefix", "own-handle", "long-socket", "same-socket"],
+)
+def test_discussion_mode_refuses(relay: dict[str, Any], room: dict[str, Any], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        discussion_config(relay, **room)
+
+
+def test_a_long_relay_socket_path_matters_only_with_discussions() -> None:
+    data = {"state_dir": "/" + "s" * 80, "socket": "/serve.sock"}
+    assert len(str(config_from(data, Path("/")).relay.socket)) == 98
+    assert config_from({**data, "state_dir": "/" + "s" * 90}, Path("/")).rooms == {}
+
+
+def test_the_two_sockets_differ_without_discussions_too() -> None:
+    data = {**FULL, "socket": "/state/one.sock", "relay": {"socket": "/state/one.sock"}}
+    with pytest.raises(ConfigError, match=r"relay\.socket must differ from socket"):
+        parse(data)
+
+
+LEGACY_SOCKET = {"state_dir": "/state", "socket": "/state/relay/relay.sock"}
+
+
+def test_a_serve_socket_at_the_relay_default_still_works_without_discussions() -> None:
+    config = parse({**FULL, **LEGACY_SOCKET, "relay": {}})
+    assert config.socket == Path("/state/relay/relay.sock")
+
+
+def test_a_serve_socket_at_the_relay_default_is_refused_with_discussions() -> None:
+    with pytest.raises(ConfigError, match=r"relay\.socket must differ from socket"):
+        discussion_config(top=LEGACY_SOCKET)

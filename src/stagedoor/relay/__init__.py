@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from types import FrameType
 
+from stagedoor.config import Config, discussion_rooms, relay_shares_socket
 from stagedoor.process import (
     EXIT_FAILED,
     EXIT_USAGE,
@@ -19,6 +20,7 @@ from stagedoor.process import (
 )
 from stagedoor.protocol import Client
 from stagedoor.relay.context import RelayDeps, ServeClient
+from stagedoor.relay.control import Control
 from stagedoor.relay.loop import Relay
 from stagedoor.relay.runner import Runner, run_process
 from stagedoor.relay.state import RelayState
@@ -50,9 +52,20 @@ def main(
     signals = (signal.SIGTERM, signal.SIGINT)
     previous = {sig: signal.signal(sig, shutdown.on_signal) for sig in signals}
     previous_wakeup = signal.set_wakeup_fd(shutdown.wakeup_fd)
+    control: Control | None = None
     try:
         state = RelayState(state_dir / "relay.sqlite")
         try:
+            configured = bool(discussion_rooms(config.rooms))
+            if configured or state.unfinished_discussions():
+                try:
+                    control = listen(config)
+                except OSError as exc:
+                    say(f"cannot listen on {config.relay.socket}: {exc.strerror or exc}")
+                    if configured:
+                        return EXIT_FAILED
+                else:
+                    shutdown.watch(control.fileno())
             deps = RelayDeps(
                 runner=runtime.runner,
                 serve=runtime.make_serve(config.socket),
@@ -60,20 +73,29 @@ def main(
                 sleep=shutdown.sleep,
                 env=env,
             )
-            return Relay(config, state, deps, shutdown.requested).run()
+            return Relay(config, state, deps, shutdown.requested, control).run()
         finally:
             state.close()
     finally:
         signal.set_wakeup_fd(previous_wakeup)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if control is not None:
+            control.close()
         shutdown.close()
         release_lock(lock)
+
+
+def listen(config: Config) -> Control:
+    if relay_shares_socket(config):
+        raise OSError("serve uses this path; set relay.socket to another one")
+    return Control(config.relay.socket)
 
 
 class Shutdown:
     def __init__(self) -> None:
         self._requested = False
+        self._watched: list[int] = []
         self._read, self.wakeup_fd = os.pipe()
         os.set_blocking(self._read, False)
         os.set_blocking(self.wakeup_fd, False)
@@ -86,9 +108,12 @@ class Shutdown:
     def requested(self) -> bool:
         return self._requested
 
+    def watch(self, fd: int) -> None:
+        self._watched.append(fd)
+
     def sleep(self, seconds: float) -> None:
         if not self._requested:
-            select.select([self._read], [], [], seconds)
+            select.select([self._read, *self._watched], [], [], seconds)
         with contextlib.suppress(BlockingIOError):
             while os.read(self._read, 512):
                 pass

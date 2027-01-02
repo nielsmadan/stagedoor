@@ -7,7 +7,7 @@ import pytest
 
 from conftest import inbound
 from relay_fakes import reply_failures
-from stagedoor.relay.state import Cursor, RelayState
+from stagedoor.relay.state import Cursor, NewDiscussion, RelayState
 
 AT = "2026-12-10T14:00:00Z"
 
@@ -119,7 +119,7 @@ def test_reopen_keeps_data(tmp_path: Path) -> None:
 def test_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "relay.sqlite"
     conn = sqlite3.connect(path)
-    conn.execute("PRAGMA user_version = 3")
+    conn.execute("PRAGMA user_version = 4")
     conn.close()
     with pytest.raises(RuntimeError, match="newer than supported"):
         RelayState(path)
@@ -135,6 +135,8 @@ def test_upgrade_copies_existing_cursors_including_empty(tmp_path: Path) -> None
         conn.execute("DROP TABLE thread_cursor")
         conn.execute("DROP TABLE reply_disposition")
         conn.execute("DROP INDEX delivery_pending_post")
+        conn.execute("DROP TABLE discussion")
+        conn.execute("ALTER TABLE delivery DROP COLUMN discussion_id")
         conn.execute("ALTER TABLE delivery DROP COLUMN recovery_started_at")
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
@@ -144,3 +146,37 @@ def test_upgrade_copies_existing_cursors_including_empty(tmp_path: Path) -> None
     upgraded.set_cursor("g", "cb_2")
     upgraded.set_thread_cursor("g", "cb_2")
     upgraded.close()
+
+
+def new(id: str, room: str) -> NewDiscussion:
+    return NewDiscussion(id, room, f"{room}-{id}", ("ann",), 60, -100123, None)
+
+
+def test_upgrade_from_schema_2_keeps_deliveries_and_allows_discussions(tmp_path: Path) -> None:
+    path = tmp_path / "relay.sqlite"
+    initial = RelayState(path)
+    initial.set_cursor("g", "cb_1")
+    initial.mark_sending(inbound(1), "cb_1", AT)
+    initial.close()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE discussion")
+        conn.execute("ALTER TABLE delivery DROP COLUMN discussion_id")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    upgraded = RelayState(path)
+    row = upgraded.delivery(1)
+    assert row is not None
+    assert (row.cursor_at_send, row.discussion_id) == ("cb_1", None)
+    assert upgraded.cursor("g").last_message_id == "cb_1"
+    upgraded.reserve_discussion(new("a", "desk"), AT)
+    with pytest.raises(sqlite3.IntegrityError):
+        upgraded.reserve_discussion(new("b", "desk"), AT)
+    assert [d.id for d in upgraded.unfinished_discussions()] == ["a"]
+    upgraded.close()
+
+
+def test_the_store_allows_one_unfinished_discussion_per_room(state: RelayState) -> None:
+    state.reserve_discussion(new("a", "desk"), AT)
+    state.reserve_discussion(new("b", "lab"), AT)
+    with pytest.raises(sqlite3.IntegrityError):
+        state.reserve_discussion(new("c", "desk"), AT)

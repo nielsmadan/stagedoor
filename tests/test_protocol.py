@@ -135,3 +135,8 @@ def test_client_timeout_is_internal(short_dir: Path) -> None:
     finally:
         listener.close()
     assert (raised.value.code, raised.value.permanent) == ("internal", False)
+
+
+def test_a_relay_that_is_not_running_is_named(short_dir: Path) -> None:
+    with pytest.raises(ConnectionError, match="relay is not reachable"):
+        Client(short_dir / "relay.sock", peer="relay").call("discussion.status", room="desk")

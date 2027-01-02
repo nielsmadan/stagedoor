@@ -19,8 +19,10 @@ just test           # pytest -q, no coverage
 just format         # ruff format (writes)
 just build          # sdist, then the wheel built from that sdist
 just check-dist     # build, install each archive in a fresh venv and smoke-test the CLI
-just release --dry-run   # curtains release preview; never run a real release unasked
+just release --dry-run   # curtains release preview
 ```
+
+Release only when asked to, or when releasing is your role.
 
 Run one test with `uv run --locked pytest tests/test_store.py::test_name -q`.
 
@@ -33,12 +35,15 @@ curtains and never edited by hand.
 
 ## Layout
 
-- `src/stagedoor/cli.py`: argument parsing and the `send`, `status`, `rooms`, `create-topic`, `rename-topic`, `doctor` commands.
+- `src/stagedoor/cli.py`: argument parsing and the `send`, `status`, `rooms`, `create-topic`, `rename-topic`, `discussion`, `doctor` commands.
 - `src/stagedoor/build_version.py`: CLI `--version` resolution from packaged `git archive` (`export-subst`) metadata.
 - `src/stagedoor/serve.py`, `store.py`, `telegram.py`: the token-holding process, its SQLite store
   and the Telegram client.
 - `src/stagedoor/relay/`: the relay loop, bridges, callboard history lookup and its own state.
-- `src/stagedoor/protocol.py`: the Unix-socket protocol, the only thing serve and relay share.
+  `discussions.py` opens, checks and closes temporary discussions; `control.py` is the relay's
+  socket, through which the `discussion` command reaches it.
+- `src/stagedoor/protocol.py`: the Unix-socket protocol, the only thing serve and relay share;
+  the relay's own socket speaks it too.
 - `src/stagedoor/config.py`: TOML config loading and validation; unknown keys are errors.
 - `tests/`: one file per module; `relay_fakes.py` and `serve_fakes.py` hold the fakes,
   `fixtures/telegram/` real-shaped updates.

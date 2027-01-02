@@ -116,6 +116,19 @@ class Outcome:
     message_id: str | None = None
     error: str = ""
     needs_setup: bool = False
+    refused: bool = False
+    held: tuple[Mapping[str, Any], ...] = ()
+
+
+def held_recipients(envelope: Envelope) -> tuple[Mapping[str, Any], ...]:
+    message = envelope.data.get("message")
+    receipts = message.get("receipts") if isinstance(message, Mapping) else None
+    rung = {
+        receipt.get("recipient")
+        for receipt in (receipts if isinstance(receipts, list) else [])
+        if isinstance(receipt, Mapping) and receipt.get("ping") in {"idle", "now"}
+    }
+    return tuple(away for away in envelope.items("away") if away.get("handle") not in rung)
 
 
 def callboard_outcome(envelope: Envelope) -> Outcome:
@@ -143,16 +156,23 @@ class Callboard:
         self._env = env
 
     def run(
-        self, args: Sequence[str], *, stdin: str | None = None, quiet: bool = False
+        self,
+        args: Sequence[str],
+        *,
+        stdin: str | None = None,
+        quiet: bool = False,
+        timeout: float = CALLBOARD_TIMEOUT,
     ) -> Envelope:
-        return self._call([*args, "--as", self.handle], stdin=stdin, quiet=quiet)
+        return self._call([*args, "--as", self.handle], stdin=stdin, quiet=quiet, timeout=timeout)
 
-    def join(self) -> Envelope:
-        return self._call(["join", self.handle, "--human"], stdin=None, quiet=False)
-
-    def _call(self, args: Sequence[str], *, stdin: str | None, quiet: bool) -> Envelope:
-        env = {**self._env, "CALLBOARD_TRACE": "off"} if quiet else self._env
-        run = self._runner(
-            [self._bin, *args, "--json"], stdin=stdin, env=env, timeout=CALLBOARD_TIMEOUT
+    def join(self, timeout: float = CALLBOARD_TIMEOUT) -> Envelope:
+        return self._call(
+            ["join", self.handle, "--human"], stdin=None, quiet=False, timeout=timeout
         )
+
+    def _call(
+        self, args: Sequence[str], *, stdin: str | None, quiet: bool, timeout: float
+    ) -> Envelope:
+        env = {**self._env, "CALLBOARD_TRACE": "off"} if quiet else self._env
+        run = self._runner([self._bin, *args, "--json"], stdin=stdin, env=env, timeout=timeout)
         return parse_envelope(run)

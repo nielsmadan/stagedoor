@@ -16,6 +16,14 @@ bridge = "callboard"
 members = ["builder-1", "reviewer-1"]
 group = "tg-ops"
 
+[rooms.desk]
+channel = "home"
+topic_id = 12
+bridge = "callboard"
+members = ["builder-1", "reviewer-1", "writer-1"]
+group = "desk"
+discussion_idle_seconds = 7200
+
 [rooms.hooks]
 channel = "home"
 topic_id = 9

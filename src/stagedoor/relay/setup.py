@@ -1,27 +1,41 @@
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 
-from stagedoor.config import CallboardBridge, Config, Room
-from stagedoor.relay.bridges import SETUP_CODES
+from stagedoor.config import CallboardBridge, Config, Room, discussion_rooms
+from stagedoor.relay.bridges import CALLBOARD_TIMEOUT, SETUP_CODES
 from stagedoor.relay.context import Context
 from stagedoor.relay.history import HistoryError
 
 log = logging.getLogger(__name__)
 
 SETUP_INTERVAL = timedelta(minutes=5)
+DISCUSSION_GROUP_RE = re.compile(r"Telegram room .+, discussion [0-9a-f]{8}", re.DOTALL)
 
 
 class SetupRefused(Exception):
     pass
 
 
-def callboard_rooms(config: Config) -> list[tuple[Room, CallboardBridge]]:
+class CallboardError(Exception):
+    pass
+
+
+def discussion_description(discussion_id: str, room: str) -> str:
+    return f"Telegram room {room}, discussion {discussion_id}"
+
+
+def fixed_rooms(config: Config) -> list[tuple[Room, CallboardBridge]]:
     return [
         (room, room.bridge)
         for room in config.rooms.values()
-        if isinstance(room.bridge, CallboardBridge)
+        if isinstance(room.bridge, CallboardBridge) and not room.bridge.has_discussions
     ]
+
+
+def uses_callboard(config: Config) -> bool:
+    return bool(fixed_rooms(config) or discussion_rooms(config.rooms))
 
 
 class GroupSetup:
@@ -31,11 +45,12 @@ class GroupSetup:
         self._history = ctx.history
         self._clock = ctx.deps.clock
         self._stopping = ctx.stopping
-        self._rooms = callboard_rooms(ctx.config)
+        self._rooms = fixed_rooms(ctx.config)
+        self._active = uses_callboard(ctx.config) or bool(ctx.state.unfinished_discussions())
         self._handle = ctx.handle
         self._ready: dict[str, tuple[str, ...]] = {}
         self._due_at: datetime | None = None
-        self._unreachable: set[str] = set()
+        self._unusable: set[str] = set()
 
     def due(self) -> bool:
         return self._due_at is None or self._clock() >= self._due_at
@@ -53,10 +68,12 @@ class GroupSetup:
 
     def run(self) -> None:
         self._due_at = self._clock() + SETUP_INTERVAL
-        if not self._rooms:
+        if not self._active:
             return
-        handles = self._ensure_handle()
-        if handles is None:
+        try:
+            handles = self.participants()
+        except CallboardError as exc:
+            log.warning("%s", exc)
             return
         for room, bridge in self._rooms:
             if self._stopping():
@@ -91,29 +108,29 @@ class GroupSetup:
         self._state.initialize_cursors(group, main, thread)
         return True
 
-    def _ensure_handle(self) -> set[str] | None:
-        who = self._cb.run(["who"])
+    def participants(self, timeout: float = CALLBOARD_TIMEOUT) -> dict[str, Mapping[str, object]]:
+        who = self._cb.run(["who"], timeout=timeout)
         if not who.ok and who.code == "unknown_handle":
-            joined = self._cb.join()
+            joined = self._cb.join(timeout)
             if not joined.ok:
-                log.error("cannot join callboard as %s: %s", self._handle, joined.describe())
-                return None
+                raise CallboardError(
+                    f"cannot join callboard as {self._handle}: {joined.describe()}"
+                )
             log.info("joined callboard as human handle %s", self._handle)
-            who = self._cb.run(["who"])
+            who = self._cb.run(["who"], timeout=timeout)
         if not who.ok:
-            log.warning("callboard who failed: %s", who.describe())
-            return None
-        kinds = {str(p.get("handle")): p.get("kind") for p in who.items("participants")}
-        kind = kinds.get(self._handle)
+            raise CallboardError(f"callboard who failed: {who.describe()}")
+        found = {str(p.get("handle")): p for p in who.items("participants")}
+        kind = found.get(self._handle, {}).get("kind")
         if kind is not None and kind != "human":
             raise SetupRefused(
                 f"callboard handle {self._handle} is a {kind} handle; the relay needs a "
                 "human handle (set relay.callboard_handle to an unused name)"
             )
-        return set(kinds)
+        return found
 
     def _setup_room(
-        self, room: Room, bridge: CallboardBridge, handles: set[str]
+        self, room: Room, bridge: CallboardBridge, handles: Mapping[str, object]
     ) -> tuple[str, ...] | None:
         joined = tuple(m for m in bridge.members if m in handles)
         absent = [m for m in bridge.members if m not in handles]
@@ -121,12 +138,18 @@ class GroupSetup:
             log.warning(
                 "room %s: not joined to callboard, left out: %s", room.name, ", ".join(absent)
             )
+        if self._state.has_discussion_group(bridge.group):
+            self._refuse_discussion_group(room, bridge)
+            return None
         info = self._cb.run(["group", "info", bridge.group])
         if not info.ok and info.code != "conversation_not_found":
             log.warning(
                 "room %s: group info %s failed: %s", room.name, bridge.group, info.describe()
             )
             return self._ready.get(room.name)
+        if info.ok and is_discussion_group(info.data):
+            self._refuse_discussion_group(room, bridge)
+            return None
         present = group_members(info.data) if info.ok else self._create_group(room, bridge, joined)
         if present is None:
             return None
@@ -169,16 +192,25 @@ class GroupSetup:
             log.error(
                 "room %s: cannot create group %s: %s", room.name, bridge.group, created.describe()
             )
-        elif bridge.group not in self._unreachable:
-            self._unreachable.add(bridge.group)
-            log.error(
-                "room %s: callboard group %s exists and %s is not a member; "
-                "add it from a member's session",
-                room.name,
+        else:
+            self._complain_once(
                 bridge.group,
-                self._handle,
+                f"room {room.name}: callboard group {bridge.group} exists and {self._handle} "
+                "is not a member; add it from a member's session",
             )
         return None
+
+    def _refuse_discussion_group(self, room: Room, bridge: CallboardBridge) -> None:
+        self._complain_once(
+            bridge.group,
+            f"room {room.name}: group {bridge.group} belongs to a discussion; "
+            "set another group for this room",
+        )
+
+    def _complain_once(self, group: str, problem: str) -> None:
+        if group not in self._unusable:
+            self._unusable.add(group)
+            log.error("%s", problem)
 
     def _add_members(self, room: Room, bridge: CallboardBridge, missing: Sequence[str]) -> None:
         for member in missing:
@@ -199,3 +231,9 @@ def group_members(data: Mapping[str, object]) -> set[str]:
     group = data.get("group")
     members = group.get("members") if isinstance(group, Mapping) else None
     return {str(m) for m in members} if isinstance(members, list) else set()
+
+
+def is_discussion_group(data: Mapping[str, object]) -> bool:
+    group = data.get("group")
+    description = group.get("description") if isinstance(group, Mapping) else None
+    return isinstance(description, str) and bool(DISCUSSION_GROUP_RE.fullmatch(description))

@@ -1,6 +1,7 @@
+import itertools
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from stagedoor.relay.history import Paging
 from stagedoor.relay.loop import Relay
 from stagedoor.relay.runner import CompletedRun
 from stagedoor.relay.state import RelayState
+from stagedoor.timing import iso
 
 START = datetime(2026, 12, 10, 14, 2, 0, tzinfo=UTC)
 
@@ -90,6 +92,9 @@ class FakeCallboard:
     hide_threads: bool = False
     timeouts_after_post: int = 0
     counter: int = 0
+    clock: Callable[[], datetime] | None = None
+    away: dict[str, str | None] = field(default_factory=dict)
+    creators: dict[str, tuple[str, str | None]] = field(default_factory=dict)
 
     def post(
         self, conversation: str, sender: str, body: str, parent: str | None = None
@@ -101,7 +106,7 @@ class FakeCallboard:
             "sender": sender,
             "body": body,
             "parent_id": parent,
-            "created_at": "2026-12-10T14:03:00Z",
+            "created_at": "2026-12-10T14:03:00Z" if self.clock is None else iso(self.clock()),
             "attachments": [],
             "unread_by": [],
         }
@@ -177,10 +182,16 @@ class FakeCallboard:
                 "warnings": [],
                 "you": actor,
                 "participants": [
-                    {"handle": h, "kind": k, "route": None} for h, k in self.participants.items()
+                    {"handle": h, "kind": k, "route": None, "away": self._away_of(h)}
+                    for h, k in self.participants.items()
                 ],
             }
         )
+
+    def _away_of(self, handle: str) -> dict[str, Any] | None:
+        if handle not in self.away:
+            return None
+        return {"handle": handle, "note": None, "ends_at": self.away[handle]}
 
     def _join(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
         self.participants[rest[0]] = "human" if "--human" in rest else "agent"
@@ -190,7 +201,14 @@ class FakeCallboard:
         members = self.groups.get(rest[0])
         if members is None or actor not in members:
             return error_run("conversation_not_found")
-        return ok_run({"warnings": [], "group": {"name": rest[0], "members": sorted(members)}})
+        creator, description = self.creators.get(rest[0], (None, None))
+        group = {
+            "name": rest[0],
+            "members": sorted(members),
+            "created_by": creator,
+            "description": description,
+        }
+        return ok_run({"warnings": [], "group": group})
 
     def _group_create(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
         positional, flags = self._flags(rest)
@@ -202,6 +220,7 @@ class FakeCallboard:
         if positional[0] in self.groups:
             return error_run("group_exists", 1)
         self.groups[positional[0]] = members
+        self.creators[positional[0]] = (actor or "", flags.get("--description"))
         return ok_run({"warnings": [], "name": positional[0], "members": sorted(members)})
 
     def _group_add(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
@@ -210,6 +229,16 @@ class FakeCallboard:
             return error_run("unknown_handle")
         self.groups[group].append(handle)
         return ok_run({"warnings": [], "handle": handle, "added": True})
+
+    def _group_remove(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
+        group, handle = rest
+        refused = self._refusal(actor, group)
+        if refused is not None:
+            return refused
+        if handle not in self.groups[group]:
+            return error_run("not_a_member")
+        self.groups[group].remove(handle)
+        return ok_run({"warnings": [], "handle": handle, "group_deleted": False})
 
     def _group_send(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
         group = rest[0]
@@ -221,7 +250,12 @@ class FakeCallboard:
         if self.timeouts_after_post:
             self.timeouts_after_post -= 1
             return CompletedRun(-9, "", "", True)
-        return ok_run({"warnings": [], "message": {**message, "receipts": []}, "away": []})
+        mentioned = [m for m in self.groups[group] if f"@{m}" in (stdin or "").split()]
+        receipts = [
+            {"recipient": m, "ping": "hold" if m in self.away else "idle"} for m in mentioned
+        ]
+        away = [self._away_of(m) for m in mentioned if m in self.away]
+        return ok_run({"warnings": [], "message": {**message, "receipts": receipts}, "away": away})
 
     def _history(self, actor: str | None, rest: list[str], stdin: str | None) -> CompletedRun:
         positional, flags = self._flags(rest)
@@ -377,6 +411,7 @@ def harness(
         sleep=sleeps.append,
         env={"PATH": "/bin", "TOKEN_HOME": "123456:relay-must-not-pass-this"},
         paging=paging or Paging(),
+        new_id=(f"{n:08x}" for n in itertools.count(1)).__next__,
     )
     relay = Relay(config, state, deps, lambda: False)
     return Harness(config, board, serve, clock, state, sleeps, deps, relay)

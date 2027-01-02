@@ -2,7 +2,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from stagedoor.relay.bridges import Callboard, Envelope, body_marker
+from stagedoor.relay.bridges import CALLBOARD_TIMEOUT, Callboard, Envelope, body_marker
 
 HISTORY_LIMIT = 50
 MAX_HISTORY_PAGES = 20
@@ -98,6 +98,7 @@ class History:
     callboard: Callboard
     paging: Paging = field(default_factory=Paging)
     stopping: Callable[[], bool] = field(default=lambda: False, repr=False, compare=False)
+    timeout: float = CALLBOARD_TIMEOUT
 
     def page(  # noqa: PLR0913
         self,
@@ -119,7 +120,7 @@ class History:
             sender=sender,
             replies_to=replies_to,
         )
-        envelope = self.callboard.run(args, quiet=quiet)
+        envelope = self.callboard.run(args, quiet=quiet, timeout=self.timeout)
         if not envelope.ok:
             raise HistoryFailed(group, envelope)
         return page_of(envelope, group, replies_to)
@@ -128,7 +129,7 @@ class History:
         if self.stopping():
             raise HistoryFailed(group, Envelope(False, code="stopped"))
         envelope = self.callboard.run(
-            history_args(group, limit=1, replies_to=replies_to), quiet=True
+            history_args(group, limit=1, replies_to=replies_to), quiet=True, timeout=self.timeout
         )
         if not envelope.ok:
             raise HistoryFailed(group, envelope)

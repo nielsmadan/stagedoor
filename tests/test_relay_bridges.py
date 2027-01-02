@@ -15,6 +15,7 @@ from stagedoor.relay.bridges import (
     command_argv,
     command_outcome,
     command_stdin,
+    held_recipients,
     parse_envelope,
 )
 from stagedoor.relay.runner import CompletedRun
@@ -118,6 +119,13 @@ def test_callboard_outcome_classes() -> None:
     assert (other.kind, other.needs_setup) == ("transient", False)
 
 
+def test_held_recipients_leaves_out_an_away_member_who_was_rung() -> None:
+    receipts = [{"recipient": "ann", "ping": "idle"}, {"recipient": "bob", "ping": "hold"}]
+    away = [{"handle": "ann", "ends_at": None}, {"handle": "bob", "ends_at": None}]
+    run = ok_run({"message": {"id": "cb_1", "receipts": receipts}, "away": away})
+    assert held_recipients(parse_envelope(run)) == ({"handle": "bob", "ends_at": None},)
+
+
 def test_command_outcome() -> None:
     assert command_outcome(CompletedRun(0, "", "", False)).kind == "delivered"
     assert command_outcome(CompletedRun(1, "", "", False)).error == "exit 1"
@@ -133,7 +141,7 @@ def test_callboard_runs_with_handle_json_and_trace_off_only_when_quiet(tmp_path:
         calls.append((list(argv), stdin, env, timeout))
         return ok_run({})
 
-    settings = RelaySettings(tmp_path, "telegram", "/opt/cb", 5.0)
+    settings = RelaySettings(tmp_path, "telegram", "/opt/cb", 5.0, tmp_path / "relay.sock")
     board = Callboard(settings, runner, {"PATH": "/bin"})
     board.run(["group", "send", "g"], stdin="body")
     board.run(["history", "group:g"], quiet=True)

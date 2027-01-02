@@ -20,7 +20,7 @@ from relay_fakes import (
 from stagedoor.relay.history import Paging, history_args
 from stagedoor.relay.inbound import MAX_ATTEMPTS, delivery_step, notice_text, retry_delay
 from stagedoor.relay.loop import Relay, serve_backoff
-from stagedoor.relay.replies import reply_fields
+from stagedoor.relay.replies import Source, reply_fields
 from stagedoor.relay.runner import CompletedRun
 from stagedoor.relay.state import Delivery, RelayState
 
@@ -67,6 +67,7 @@ def delivery(state: str, **fields: object) -> Delivery:
         "posted": True,
         "recovery_started_at": None,
         "received_at": None,
+        "discussion_id": None,
         "updated_at": "2026-12-10T14:00:00Z",
     }
     return Delivery(**{**base, **fields})  # type: ignore[arg-type]
@@ -437,7 +438,7 @@ def test_command_bridge_gets_json_on_stdin_and_room_substituted(h: Harness) -> N
     ("room", "kind"), [("ops", "callboard"), ("hooks", "command"), ("alerts", "a bridge")]
 )
 def test_notice_names_the_bridge_kind(h: Harness, room: str, kind: str) -> None:
-    text = notice_text(inbound(9, room=room), h.config.rooms[room])
+    text = notice_text(inbound(9, room=room), h.config.rooms[room], None)
     assert text == f"Could not deliver #9 to {kind}"
 
 
@@ -1302,7 +1303,7 @@ def test_stop_after_established_cursor_sample_starts_no_more_history(
 
     monkeypatch.setattr(h.callboard, "_history", stop_after_sample)
     before = len(h.callboard.calls_of("history"))
-    relay.replies._forward_stream(h.config.rooms["ops"], "tg-ops", thread=True)
+    relay.replies._forward_stream(Source("ops", "tg-ops"), thread=True)
     assert len(h.callboard.calls_of("history")) - before == 1
     assert h.state.thread_cursor("tg-ops").last_message_id == anchor["id"]
 
@@ -1429,7 +1430,7 @@ def test_stop_during_cursor_repair_does_not_start_another_history(
 
     monkeypatch.setattr(h.callboard, "_history", stop_after_failure)
     before = len(h.callboard.calls_of("history"))
-    relay.replies._forward_stream(h.config.rooms["ops"], "tg-ops", thread=True)
+    relay.replies._forward_stream(Source("ops", "tg-ops"), thread=True)
     assert len(h.callboard.calls_of("history")) - before == 1
     assert h.state.thread_cursor("tg-ops").last_message_id == "cb_00000000dead"
 
